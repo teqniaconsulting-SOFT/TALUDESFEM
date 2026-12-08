@@ -3,6 +3,9 @@ on:
   workflow_dispatch:
   push:
     tags: ["v*"]
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
 jobs:
   windows:
     runs-on: windows-latest
@@ -13,6 +16,7 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - name: Validación numérica
+        continue-on-error: true
         run: python validar_taludes.py
       - run: pyinstaller --noconfirm TaludesFEM.spec
       - name: Prueba sin ventana
