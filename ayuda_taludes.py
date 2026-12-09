@@ -57,6 +57,55 @@ PARAMS = {
     "ru": dict(nombre="Coeficiente de presión de poros", simbolo="ru", unidad="-",
                que="Relación u/(γ·h). Valores usuales 0 a 0.5. Solo se usa si no hay superficie freática.",
                ensayo="Piezómetros (u medida) y peso de tierras sobre el punto.", tipico=None),
+    "anc_usar": dict(nombre="Incluir anclajes", simbolo="", unidad="",
+                     que="Si está marcado, los anclajes de la tabla actúan en el análisis: cada uno aplica a la masa "
+                         "deslizante una fuerza Td/separación (por metro de talud) en el punto donde su tendón corta la "
+                         "superficie de falla, dirigida hacia el interior del talud. Si el corte cae en el bulbo solo "
+                         "cuenta la adherencia que queda más allá; si cae después del extremo, el anclaje no ayuda.",
+                     ensayo="—", tipico=None),
+    "anc_inc": dict(nombre="Inclinación del anclaje", simbolo="i", unidad="°",
+                    que="Ángulo del tendón bajo la horizontal. Entre 10° y 25° es lo usual: menos de 10° dificulta la "
+                        "inyección (aire atrapado), y más de 30° desperdicia fuerza horizontal.",
+                    ensayo="Criterio de diseño y de la maquinaria de perforación.", tipico=None),
+    "anc_sv": dict(nombre="Separación vertical entre filas", simbolo="sv", unidad="m",
+                   que="Distancia en altura entre filas de anclajes. Usual 2 a 4 m. Si la carga por anclaje resulta "
+                       "excesiva, el programa reduce sv y sh automáticamente.",
+                   ensayo="Criterio de diseño.", tipico=None),
+    "anc_dcresta": dict(nombre="Primera fila bajo la corona", simbolo="", unidad="m",
+                        que="Profundidad de la primera fila de cabezas respecto a la corona del talud.",
+                        ensayo="Criterio de diseño.", tipico=None),
+    "anc_dpie": dict(nombre="Última fila sobre el pie", simbolo="", unidad="m",
+                     que="Altura de la última fila de cabezas sobre el pie del talud.",
+                     ensayo="Criterio de diseño.", tipico=None),
+    "anc_sh": dict(nombre="Separación horizontal", simbolo="sh", unidad="m",
+                   que="Distancia entre anclajes de una misma fila, perpendicular al plano de la sección. La carga por "
+                       "metro de talud es Td/sh. Usual 2 a 4 m.",
+                   ensayo="Criterio de diseño.", tipico=None),
+    "anc_D": dict(nombre="Diámetro de perforación", simbolo="D", unidad="mm",
+                  que="Diámetro del barreno del bulbo. Con la adherencia última define la longitud de bulbo: "
+                      "Lb = Td·FSb / (π·D·qs).",
+                  ensayo="Equipo de perforación disponible.", tipico=[("Anclajes en suelo", 100, 200, "-")]),
+    "anc_qs": dict(nombre="Adherencia última lechada–suelo", simbolo="qs", unidad="p",
+                   que="Esfuerzo cortante último que el suelo (o roca) puede transmitir a la lechada del bulbo. Es el "
+                       "dato más sensible del diseño: debe confirmarse con ensayos de arrancamiento (pruebas de carga).",
+                   ensayo="Ensayos de arrancamiento en campo; correlaciones con SPT/CPT (FHWA GEC-4, PTI) para prediseño.",
+                   tipico=[("Arcilla firme", 30, 100, "p"), ("Arena media a densa", 100, 250, "p"),
+                           ("Grava densa", 200, 400, "p"), ("Roca meteorizada", 500, 1000, "p")]),
+    "anc_FSb": dict(nombre="FS de adherencia", simbolo="FSb", unidad="-",
+                    que="Factor de seguridad aplicado a la adherencia última para obtener la longitud de bulbo. "
+                        "Usual 2.0 (PTI).", ensayo="Norma de diseño del proyecto.", tipico=None),
+    "anc_acero": dict(nombre="Tipo de acero", simbolo="", unidad="",
+                      que="Torón de 0.6'' (15.2 mm, fpu 1860 MPa, 140 mm², 260 kN de rotura por torón) o barra pretensada "
+                          "(1080/1230 MPa). La carga de diseño no debe pasar de 0.60·GUTS.",
+                      ensayo="Catálogo del proveedor.", tipico=None),
+    "anc_margen": dict(nombre="Margen del bulbo", simbolo="", unidad="m",
+                       que="Distancia mínima entre la superficie de falla crítica y el inicio del bulbo. La longitud libre "
+                           "se calcula hasta pasar la superficie crítica (con los anclajes puestos) más este margen. "
+                           "Mínimo usual 1.5 m.", ensayo="Criterio de diseño.", tipico=None),
+    "anc_bloqueo": dict(nombre="Carga de tensado (bloqueo) / Td", simbolo="", unidad="-",
+                        que="Fracción de la carga de diseño con que se bloquea el anclaje después de tensar. 1.0 = se "
+                            "tensa a la carga de diseño. La carga de prueba es 1.33·Td (PTI).",
+                        ensayo="Especificación del proyecto.", tipico=None),
     "sup": dict(nombre="Tipo de superficie de falla", simbolo="", unidad="",
                 que="Búsqueda circular: prueba miles de círculos y afina el crítico. Búsqueda no circular: parte del "
                     "círculo crítico y optimiza una polilínea (útil con estratos débiles delgados). Manual: usted "
@@ -137,7 +186,8 @@ def html_info(U):
          "<table border='1' cellspacing='0' cellpadding='5' width='100%'><tr bgcolor='#d9d9d9'><th>Parámetro</th>"
          "<th>Qué es</th><th>Ensayo / de dónde sale</th><th>Valores orientativos</th></tr>"]
     for k in ("H", "cot", "Lc", "pts", "fondo", "cohesion", "phi", "gamma", "gamma_sat", "agua", "ru", "sup", "metodo",
-              "ndov", "fint", "busq", "fsreq"):
+              "ndov", "fint", "busq", "fsreq", "anc_usar", "anc_inc", "anc_sv", "anc_dcresta", "anc_dpie",
+              "anc_sh", "anc_D", "anc_qs", "anc_FSb", "anc_acero", "anc_margen", "anc_bloqueo"):
         d = PARAMS[k]
         sim = f" ({d['simbolo']})" if d["simbolo"] else ""
         un = d["unidad"]
@@ -159,6 +209,22 @@ def html_info(U):
     for r in METODOS_INFO:
         f.append("<tr valign='top'>" + "".join(f"<td>{x}</td>" for x in r) + "</tr>")
     f.append("</table>")
+    f.append("<h3>3b. Anclajes pretensados</h3>"
+             "<p><b>Modelo:</b> cada anclaje aporta a la masa deslizante una fuerza Td/sh (por metro de talud) en el "
+             "punto donde su tendón corta la superficie de falla, dirigida hacia el interior del talud (la componente "
+             "vertical aumenta además la fuerza normal en la base). Se incluye en el equilibrio de fuerzas y de momentos "
+             "de todos los métodos.</p>"
+             "<p><b>Diseño automático:</b> reparte filas de anclajes en la cara del talud y halla la carga de diseño Td "
+             "mínima con la que el FS —buscando de nuevo la superficie crítica con los anclajes puestos— llega al FS "
+             "requerido. La <b>longitud libre</b> llega hasta pasar la superficie crítica más un margen; la <b>longitud "
+             "del bulbo</b> sale de Lb = Td·FSb/(π·D·qs); el <b>acero</b> se elige para que Td ≤ 0.60·GUTS; la carga "
+             "de <b>tensado (bloqueo)</b> es la fracción indicada de Td y la de <b>prueba</b> es 1.33·Td. Si la carga "
+             "por anclaje resulta mayor a lo práctico (bulbo máximo o 12 torones), densifica la malla de anclajes.</p>"
+             "<p><b>Criterios (resumen de PTI DC35.1 y FHWA GEC-4):</b> Td ≤ 0.60 GUTS; prueba ≤ 0.80 GUTS; bloqueo ≤ "
+             "0.70 GUTS; longitud libre ≥ 4.5 m (torón) o 3 m (barra); bulbo ≥ 3 m; FS de adherencia ≥ 2.</p>"
+             "<p><b>Es un prediseño.</b> La adherencia qs debe confirmarse con ensayos de arrancamiento; el programa no "
+             "diseña la placa de apoyo, la protección contra corrosión ni verifica la estabilidad del grupo de anclajes "
+             "ni la capacidad del suelo bajo la cabeza.</p>")
     f.append("<h3>4. Cómo leer los resultados</h3><ul>"
              "<li><b>FS crítico:</b> el menor factor de seguridad encontrado. FS &lt; 1 indica inestabilidad; debe superar el "
              "FS requerido.</li>"
@@ -171,7 +237,7 @@ def html_info(U):
              "<li>Con superficie <b>no circular</b> compare con el círculo: una diferencia grande indica control por un "
              "estrato débil.</li></ul>")
     f.append("<h3>5. Alcance</h3><p>Equilibrio límite 2D en deformación plana, esfuerzos efectivos, estratos horizontales, "
-             "superficie freática o ru, superficies circulares y poligonales. <b>No incluye (v0.1):</b> sismo "
+             "superficie freática o ru, superficies circulares y poligonales. <b>No incluye (v0.2):</b> sismo "
              "pseudoestático, sobrecargas, refuerzos (anclajes, geotextiles, clavos), grietas de tracción, flujo "
              "transitorio ni reducción de resistencia por elementos finitos. La presión de poros se supone hidrostática "
              "vertical bajo la freática (algo conservadora con flujo paralelo al talud).</p>")

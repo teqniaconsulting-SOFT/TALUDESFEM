@@ -41,11 +41,25 @@ class Capa:
 
 
 @dataclass
+class Anclaje:
+    """Anclaje pretensado. La cabeza está en el terreno (xh, yh); el tendón entra al talud con inclinación `inc`
+    bajo la horizontal, alejándose de la cara. Longitud libre Lf y longitud de bulbo (adherencia) Lb."""
+    xh: float
+    yh: float
+    inc: float            # ° bajo la horizontal
+    Lf: float             # longitud libre (m)
+    Lb: float             # longitud del bulbo (m)
+    T: float              # carga de diseño por anclaje (kN)
+    sh: float = 2.5       # separación horizontal entre anclajes, perpendicular al plano (m)
+
+
+@dataclass
 class Perfil:
     ground: np.ndarray                    # (n,2) x ascendente
     capas: list                           # de arriba hacia abajo
     agua: np.ndarray | None = None        # (k,2) superficie freática
     ru: float = 0.0                       # coeficiente de presión de poros (si no hay freática)
+    anclajes: list = field(default_factory=list)   # lista de Anclaje (marco original, no espejado)
 
     def yg(self, x):
         return np.interp(x, self.ground[:, 0], self.ground[:, 1])
@@ -195,6 +209,61 @@ class Dovelas:
     sup: object
     perfil: object
     xint: np.ndarray = field(default=None)
+    Qx: np.ndarray = field(default=None)      # fuerza externa por dovela (kN/m), componentes en el marco de cálculo
+    Qy: np.ndarray = field(default=None)
+    Mq: float = 0.0                           # momento de las fuerzas externas respecto a O
+    anc: list = field(default_factory=list)   # información de cada anclaje (en el marco original)
+
+
+def interseccion_anclaje(perfil, sup, a, x0, x1, sgn):
+    """Distancia s (m, a lo largo del tendón desde la cabeza) a la que el tendón corta la superficie.
+    None si no la corta dentro de la masa. Marco original; sgn=+1 si la masa se desliza hacia +x."""
+    ci, si = np.cos(np.radians(a.inc)), np.sin(np.radians(a.inc))
+    ux, uy = -sgn * ci, -si
+    smax = a.Lf + a.Lb + 60.0
+    ss = np.arange(0.0, smax, 0.1)
+    xx, yy = a.xh + ux * ss, a.yh + uy * ss
+    dentro = (xx >= x0 - 1e-9) & (xx <= x1 + 1e-9)
+    if not dentro[0]:
+        return None
+    g = yy - sup.yb(np.clip(xx, x0, x1))
+    k = np.where(~dentro)[0]
+    kmax = k[0] if len(k) else len(ss)
+    g = g[:kmax]
+    idx = np.where(g <= 0)[0]
+    if len(idx) == 0:
+        return None
+    i = idx[0]
+    if i == 0:
+        return 0.0
+    f = lambda s_: float(a.yh + uy * s_ - sup.yb(np.clip(a.xh + ux * s_, x0, x1)))
+    try:
+        return float(brentq(f, ss[i - 1], ss[i], xtol=1e-9))
+    except ValueError:
+        return float(ss[i])
+
+
+def fuerzas_anclajes(perfil, sup, x0, x1, sgn):
+    """Fuerzas que los anclajes aplican a la masa deslizante, en el punto donde el tendón corta la superficie.
+    Devuelve lista de dict(xq, yq, Qx, Qy, s, factor, T_ef) por metro de talud (kN/m)."""
+    out = []
+    for k, a in enumerate(perfil.anclajes):
+        sc = interseccion_anclaje(perfil, sup, a, x0, x1, sgn)
+        if sc is None:
+            continue
+        if sc <= a.Lf:
+            fac = 1.0
+        elif sc <= a.Lf + a.Lb:
+            fac = (a.Lf + a.Lb - sc) / max(a.Lb, 1e-9)     # capacidad de adherencia que queda tras la superficie
+        else:
+            fac = 0.0
+        if fac <= 0:
+            continue
+        ci, si = np.cos(np.radians(a.inc)), np.sin(np.radians(a.inc))
+        ux, uy = -sgn * ci, -si
+        Te = a.T * fac / a.sh                                  # kN por metro de talud
+        out.append(dict(k=k, xq=a.xh + ux * sc, yq=a.yh + uy * sc, Qx=Te * ux, Qy=Te * uy, s=sc, factor=fac, T_ef=Te))
+    return out
 
 
 def crear_dovelas(perfil, sup, n=40):
@@ -205,6 +274,7 @@ def crear_dovelas(perfil, sup, n=40):
         return None
     x0, x1 = rng
     espejo = perfil.yg(x0) < perfil.yg(x1)
+    perfil0, sup0, x0o, x1o = perfil, sup, x0, x1
     if espejo:
         perfil, sup = perfil.espejo(), sup.espejo()
         x0, x1 = -x1, -x0
@@ -289,8 +359,19 @@ def crear_dovelas(perfil, sup, n=40):
             O = tuple(np.linalg.solve(A, rhs))
         except np.linalg.LinAlgError:
             O = (0.5 * (x0 + x1), yt.max() + (x1 - x0))
+    # anclajes: fuerza en el punto donde el tendón corta la superficie (marco de cálculo = espejado si corresponde)
+    Qx, Qy, Mq = np.zeros(n), np.zeros(n), 0.0
+    info = []
+    if getattr(perfil0, "anclajes", None):
+        for f in fuerzas_anclajes(perfil0, sup0, x0o, x1o, -1.0 if espejo else 1.0):
+            xq, Fx = (-f["xq"], -f["Qx"]) if espejo else (f["xq"], f["Qx"])
+            j = int(np.clip(np.searchsorted(ed, xq) - 1, 0, n - 1))
+            Qx[j] += Fx
+            Qy[j] += f["Qy"]
+            Mq += (xq - O[0]) * f["Qy"] - (f["yq"] - O[1]) * Fx
+            info.append(f)
     return Dovelas(n, x0, x1, b, xm, yb, yt, alpha, beta, l, W, c, np.tan(np.radians(phi)), phi, ul,
-                   capa_base, espejo, O, sup, perfil, xi)
+                   capa_base, espejo, O, sup, perfil, xi, Qx, Qy, Mq, info)
 
 
 # ---------------------------------------------------------------------------- formulación general
@@ -301,10 +382,10 @@ def _coef(F, a, d):
     B = d.tphi / F
     a0, a1 = a[:-1], a[1:]
     den = ca + B * sa + a1 * (sa - B * ca)
-    g = d.W - a1 * (d.ul * sa - A * ca) - d.ul * ca - A * sa
+    g = d.W - a1 * (d.ul * sa - A * ca) - d.ul * ca - A * sa - a1 * d.Qx - d.Qy
     h = a0 - a1
     p = 1.0 + (sa - B * ca) * h / den
-    q = (sa - B * ca) * g / den + d.ul * sa - A * ca
+    q = (sa - B * ca) * g / den + d.ul * sa - A * ca + d.Qx
     return sa, ca, A, B, den, g, h, p, q
 
 
@@ -326,7 +407,7 @@ def barrido(F, a, d, detalle=False):
     S = A + B * Np
     Ox, Oy = d.O
     M = np.sum(d.W * (Ox - d.xm) + (d.xm - Ox) * Nt * ca - (d.yb - Oy) * Nt * sa
-               + S * ((d.xm - Ox) * sa + (d.yb - Oy) * ca))
+               + S * ((d.xm - Ox) * sa + (d.yb - Oy) * ca)) + d.Mq
     if detalle:
         return E[-1], M, dict(E=E, Np=Np, S=S, Nt=Nt, X=a * E)
     return E[-1], M
@@ -429,8 +510,8 @@ def _angulos_interdovela(d, metodo):
 
 def fellenius(d):
     ca, sa = np.cos(d.alpha), np.sin(d.alpha)
-    N = np.maximum(d.W * ca - d.ul, 0.0)
-    return float(np.sum(d.c * d.l + N * d.tphi) / np.sum(d.W * sa))
+    N = np.maximum(d.W * ca - d.ul - d.Qx * sa - d.Qy * ca, 0.0)
+    return float(np.sum(d.c * d.l + N * d.tphi) / np.sum(d.W * sa + d.Qx * ca - d.Qy * sa))
 
 
 def _f0_janbu(d):
@@ -499,7 +580,7 @@ def analizar_metodo(d, metodo, f_mp="semiseno", F0=None):
     Fd = out.get("_Fdet", out["F"])
     if metodo == "Fellenius":
         ca, sa = np.cos(d.alpha), np.sin(d.alpha)
-        Np = np.maximum(d.W * ca - d.ul, 0.0)
+        Np = np.maximum(d.W * ca - d.ul - d.Qx * sa - d.Qy * ca, 0.0)
         out["det"] = dict(Np=Np, S=(d.c * d.l + Np * d.tphi) / out["F"])
     else:
         _, _, det = barrido(Fd, a, d, detalle=True)

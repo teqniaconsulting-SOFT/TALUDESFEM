@@ -16,11 +16,11 @@ from taludes_le import (Circulo, Poligonal, crear_dovelas, analizar_metodo, fell
 def bishop_rapido(d, F=None, it=60):
     """Bishop simplificado por iteración de punto fijo (forma cerrada); None si no converge."""
     sa, ca = np.sin(d.alpha), np.cos(d.alpha)
-    den = np.sum(d.W * sa)
+    den = np.sum(d.W * sa) + (d.Mq / d.sup.R if d.Mq else 0.0)     # el momento de los anclajes reduce el actuante
     if den <= 1e-9:
         return None
     b = d.l * ca
-    num0 = d.c * b + (d.W - d.ul * ca) * d.tphi
+    num0 = d.c * b + (d.W - d.Qy - d.ul * ca) * d.tphi
     F = F or max(fellenius(d), 0.3)
     for _ in range(it):
         ma = ca + sa * d.tphi / F

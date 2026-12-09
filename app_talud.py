@@ -29,13 +29,18 @@ from PySide6 import QtCore, QtGui, QtWidgets
 import ayuda_taludes as AYT
 from ayuda_suelos import UNIDADES
 from taludes_busqueda import buscar_circular, buscar_poligonal
-from taludes_le import (Capa, Circulo, Perfil, Poligonal, METODOS, SOLO_CIRCULAR, analizar, _tramo_dentro,
+import informe_taludes as INF
+import taludes_anclajes as TA
+from dataclasses import asdict
+import tempfile
+from taludes_le import (Anclaje, Capa, Circulo, Perfil, Poligonal, METODOS, SOLO_CIRCULAR, analizar, _tramo_dentro,
                         crear_dovelas)
 
 APP = "TaludesFEM"
-VERSION = "0.1"
+VERSION = "0.3"
 G = 9.80665
 UNID_DEFECTO = "t/m², t/m³"
+ANC_KEYS = ["xh", "yh", "inc", "Lf", "Lb", "T", "sh"]
 KEYS = ["nombre", "fondo", "c", "phi", "gamma", "gamma_sat"]
 TIPO = {"c": "p", "gamma": "g", "gamma_sat": "g"}
 COLORES = ["#E8D5A9", "#C9B48A", "#A8C5A0", "#B9C7D9", "#D9B9C9", "#C2B8A3"]
@@ -67,6 +72,7 @@ PROYECTO_DEFECTO = {
     "superficie": SUPERFICIES[0], "metodo": "Spencer", "precision": "Normal (≈ 5 s)", "fmp": "semiseno",
     "circ": [30.0, 30.0, 30.0], "poli": [[15.0, 10.0], [30.0, 3.0], [45.0, 0.0], [60.0, 0.0]],
     "fsreq": 1.5,
+    "anc_usar": False, "anc": [], "anc_dis": dict(TA.DISENO_DEFECTO),
 }
 
 
@@ -78,7 +84,17 @@ def perfil_de(p):
         agua = np.array(p["agua"], float)
     elif p["agua_modo"] == "ru":
         ru = float(p["ru"])
-    return Perfil(g, capas, agua, ru)
+    per = Perfil(g, capas, agua, ru)
+    if p.get("anc_usar") and p.get("anc"):
+        per.anclajes = [Anclaje(**{k: float(a[k]) for k in ANC_KEYS}) for a in p["anc"]]
+    return per
+
+
+def _ref_de(p, res, sup):
+    m = p["metodo"]
+    if m not in res or res[m]["F"] is None or (sup.tipo == "poligonal" and m in SOLO_CIRCULAR):
+        m = "Spencer"
+    return m, res.get(m, {}).get("F")
 
 
 def ejecutar(p, callback=None, cancelar=None):
@@ -115,8 +131,62 @@ def ejecutar(p, callback=None, cancelar=None):
     if d is None:
         raise RuntimeError("La superficie indicada no es válida (debe cortar el terreno en dos puntos y quedar "
                            "completamente bajo él).")
-    out.update(d=d, res=res, sup=sup, t=time.time() - t0)
+    out.update(d=d, res=res, sup=sup)
+    if per.anclajes:
+        dp = {**TA.DISENO_DEFECTO, **p.get("anc_dis", {})}
+        out["dp"] = dp
+        out["anc_filas"], out["anc_avisos"] = TA.resumen_anclajes(per, per.anclajes, dp, sup)
+        # línea base sin anclajes (misma búsqueda, o la misma superficie si es manual)
+        per0 = TA.con_anclajes(per, [])
+        mref, _ = _ref_de(p, res, sup)
+        try:
+            if tipo.startswith("Búsqueda"):
+                r0 = buscar_circular(per0, metodo if metodo not in ("Fellenius",) else "Bishop simplificado",
+                                     nx=pr["nx"], ny=pr["ny"], nR=pr["nR"], n=pr["n"], n_final=pr["nf"], cancelar=cancelar)
+                sup0 = r0["circulo"] if r0 is not None else None
+            else:
+                sup0 = sup
+            if sup0 is not None:
+                _, res0 = analizar(per0, sup0, [mref], n=pr["nf"], f_mp=p["fmp"])
+                out["F_sin"], out["m_sin"], out["sup_sin"] = res0[mref]["F"], mref, sup0
+        except Exception:
+            pass
+    out["t"] = time.time() - t0
     return out
+
+
+def ejecutar_diseno(p, callback=None, cancelar=None):
+    """Diseña los anclajes para el FS requerido y devuelve el análisis completo con ellos puestos."""
+    t0 = time.time()
+    p0 = {**p, "anc_usar": False, "anc": []}
+    per = perfil_de(p0)
+    dp = {**TA.DISENO_DEFECTO, **p.get("anc_dis", {})}
+    fsreq = p["fsreq"]
+    dis = TA.disenar(per, dp, fsreq, (lambda i, n, s: callback(i, n + 8)) if callback else None, cancelar)
+    if not dis["anclajes"]:
+        r = ejecutar(p0, None, cancelar)
+        r["diseno"] = dict(msg=dis["msg"], ok=dis["ok"], avisos=[], F0=dis["F0"])
+        return r
+    anc = dis["anclajes"]
+    dp2 = dis["dp"]
+    sup_tipo = p["superficie"] if p["superficie"].startswith("Búsqueda") else SUPERFICIES[0]
+    r, F, m = None, None, ""
+    for k in range(7):
+        p2 = {**p, "superficie": sup_tipo, "anc_usar": True, "anc_dis": dp2, "anc": [asdict(a) for a in anc]}
+        if callback:
+            callback(60 + k, 68)
+        r = ejecutar(p2, None, cancelar)
+        m, F = _ref_de(p2, r["res"], r["sup"])
+        if F is not None and F >= fsreq - 1e-9:
+            break
+        T = anc[0].T * 1.04
+        anc = TA.armar(per, [(a.xh, a.yh) for a in anc], T, dp2, [a.Lf for a in anc])
+    ok = F is not None and F >= fsreq - 1e-9
+    filas, avisos = TA.resumen_anclajes(per, anc, dp2, r["sup"])
+    r["diseno"] = dict(msg=dis["msg"], ok=ok, avisos=avisos, F0=dis["F0"], F=F, m=m, T=anc[0].T, n=len(anc),
+                       dens=dis.get("dens"), fsreq=fsreq)
+    r["t"] = time.time() - t0
+    return r
 
 
 class Worker(QtCore.QObject):
@@ -124,9 +194,10 @@ class Worker(QtCore.QObject):
     terminado = QtCore.Signal(object)
     error = QtCore.Signal(str)
 
-    def __init__(self, p):
+    def __init__(self, p, modo="calc"):
         super().__init__()
         self.p = p
+        self.modo = modo
         self._c = False
 
     def cancelar(self):
@@ -135,7 +206,8 @@ class Worker(QtCore.QObject):
     @QtCore.Slot()
     def run(self):
         try:
-            r = ejecutar(self.p, lambda i, n: self.progreso.emit(i, n), lambda: self._c)
+            fn = ejecutar_diseno if self.modo == "diseno" else ejecutar
+            r = fn(self.p, lambda i, n: self.progreso.emit(i, n), lambda: self._c)
             r["cancelado"] = self._c
             self.terminado.emit(r)
         except Exception as ex:
@@ -327,6 +399,60 @@ class Ventana(QtWidgets.QMainWindow):
         v4.addWidget(self.w_poli)
         lay.addWidget(g4)
 
+        g6 = QtWidgets.QGroupBox("Anclajes pretensados (opcional)")
+        v6 = QtWidgets.QVBoxLayout(g6)
+        self.anc_usar = QtWidgets.QCheckBox("Incluir los anclajes de la tabla en el análisis")
+        self.anc_usar.setToolTip(AYT.tooltip("anc_usar", UNIDADES[UNID_DEFECTO]))
+        v6.addWidget(self.anc_usar)
+        f6 = QtWidgets.QFormLayout()
+        d0 = TA.DISENO_DEFECTO
+        self.a_inc = self._num(0, 60, 1, 1)
+        self.a_sv = self._num(0.5, 20, 2, 0.5)
+        self.a_dc = self._num(0, 50, 2, 0.5)
+        self.a_dp = self._num(0, 50, 2, 0.5)
+        self.a_sh = self._num(0.5, 20, 2, 0.5)
+        self.a_D = self._num(50, 600, 0, 10)
+        self.a_qs = self._num(0.01, 1e5, 2, 10)
+        self.a_FSb = self._num(1.0, 5.0, 2, 0.1)
+        self.a_acero = QtWidgets.QComboBox()
+        self.a_acero.addItems(TA.ACEROS)
+        self.a_margen = self._num(0, 20, 2, 0.5)
+        self.a_bloq = self._num(0.3, 1.3, 2, 0.05)
+        for etq, clave, w in (("Inclinación bajo la horizontal (°)", "anc_inc", self.a_inc),
+                              ("Separación vertical entre filas (m)", "anc_sv", self.a_sv),
+                              ("Primera fila bajo la corona (m)", "anc_dcresta", self.a_dc),
+                              ("Última fila sobre el pie (m)", "anc_dpie", self.a_dp),
+                              ("Separación horizontal (m)", "anc_sh", self.a_sh),
+                              ("Diámetro de perforación (mm)", "anc_D", self.a_D),
+                              ("Adherencia última lechada–suelo qs", "anc_qs", self.a_qs),
+                              ("FS de adherencia", "anc_FSb", self.a_FSb),
+                              ("Tipo de acero", "anc_acero", self.a_acero),
+                              ("Margen del bulbo tras la superficie (m)", "anc_margen", self.a_margen),
+                              ("Tensado (bloqueo) / carga de diseño", "anc_bloqueo", self.a_bloq)):
+            f6.addRow(self._lbl(etq, clave), w)
+        v6.addLayout(f6)
+        self.b_dis = QtWidgets.QPushButton("⚓  Diseñar anclajes para el FS requerido")
+        self.b_dis.setStyleSheet("font-weight:bold; padding:6px;")
+        self.b_dis.clicked.connect(self.disenar_anclajes)
+        v6.addWidget(self.b_dis)
+        v6.addWidget(QtWidgets.QLabel("Anclajes (editables; el diseño automático rellena esta tabla):"))
+        self.t_anc = QtWidgets.QTableWidget(0, len(ANC_KEYS))
+        self.t_anc.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.t_anc.setMinimumHeight(150)
+        self.t_anc.itemChanged.connect(lambda *_: self.vista_previa())
+        v6.addWidget(self.t_anc)
+        hb6 = QtWidgets.QHBoxLayout()
+        ba, bb_, bc = (QtWidgets.QPushButton("+ anclaje"), QtWidgets.QPushButton("− anclaje"),
+                       QtWidgets.QPushButton("Borrar todos"))
+        ba.clicked.connect(self.agregar_anclaje)
+        bb_.clicked.connect(self.quitar_anclaje)
+        bc.clicked.connect(lambda: (self._llenar_anc([]), self.vista_previa()))
+        for b_ in (ba, bb_, bc):
+            hb6.addWidget(b_)
+        hb6.addStretch()
+        v6.addLayout(hb6)
+        lay.addWidget(g6)
+
         g5 = QtWidgets.QGroupBox("Cálculo")
         f5 = QtWidgets.QFormLayout(g5)
         self.fmp = QtWidgets.QComboBox()
@@ -377,6 +503,15 @@ class Ventana(QtWidgets.QMainWindow):
         self.t_dov.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         v.addWidget(self.t_dov)
         self.tabs.addTab(w, "Dovelas")
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        self.t_ares = QtWidgets.QTableWidget()
+        self.t_ares.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        v.addWidget(self.t_ares, 3)
+        self.txt_anc = QtWidgets.QTextEdit()
+        self.txt_anc.setReadOnly(True)
+        v.addWidget(self.txt_anc, 2)
+        self.tabs.addTab(w, "Anclajes")
         self.resumen = QtWidgets.QTextEdit()
         self.resumen.setReadOnly(True)
         self.resumen.setFont(QtGui.QFont("Consolas", 10))
@@ -390,7 +525,10 @@ class Ventana(QtWidgets.QMainWindow):
         ma = mb.addMenu("&Archivo")
         for txt, fn, sc_ in (("Nuevo", self.nuevo, "Ctrl+N"), ("Abrir proyecto…", self.abrir, "Ctrl+O"),
                              ("Guardar proyecto…", self.guardar, "Ctrl+S"),
-                             ("Exportar resultados…", self.exportar, "Ctrl+E"), (None, None, None),
+                             ("Exportar resultados…", self.exportar, "Ctrl+E"),
+                             ("Exportar datos a Excel…", self.exportar_excel, "Ctrl+X"),
+                             ("Informe en PDF…", lambda: self.informe("pdf"), "Ctrl+P"),
+                             ("Informe en Word…", lambda: self.informe("docx"), "Ctrl+W"), (None, None, None),
                              ("Salir", self.close, "Ctrl+Q")):
             if txt is None:
                 ma.addSeparator()
@@ -410,6 +548,7 @@ class Ventana(QtWidgets.QMainWindow):
         for w_ in (self.xc, self.yc, self.Rc, self.ru):
             w_.valueChanged.connect(self.vista_previa)
         self.fsreq.valueChanged.connect(self._reevaluar)
+        self.anc_usar.toggled.connect(self.vista_previa)
 
     def _visibilidad(self, *_):
         s = self.sup.currentText()
@@ -442,12 +581,15 @@ class Ventana(QtWidgets.QMainWindow):
 
     def cambiar_unidades(self, *_):
         try:
-            est = self.leer()["estratos"]
+            pl = self.leer()
+            est, anc, dis = pl["estratos"], pl["anc"], pl["anc_dis"]
         except Exception:
-            est = None
+            est, anc, dis = None, None, None
         self._u_tabla = self.unid.currentText()
         if est is not None:
             self._llenar_tabla(est)
+            self._llenar_anc(anc)
+            self._poner_dis(dis)
         self._refrescar_ayuda()
         if self.r is not None:
             self._redibujar()
@@ -539,6 +681,92 @@ class Ventana(QtWidgets.QMainWindow):
         self._llenar_pts(self.t_terreno, pts)
         self.vista_previa()
 
+    # ------------------------------------------------------------------------------------ anclajes
+    def _uf(self, U=None):
+        return (U or UNIDADES[self._u_tabla])["f"].split("/")[0]
+
+    def _cols_anc(self, U):
+        return ["x cabeza (m)", "Cota cabeza (m)", "Incl. (°)", "L libre (m)", "L bulbo (m)",
+                f"Td ({self._uf(U)})", "Sep. horiz. (m)"]
+
+    def _poner_celda_anc(self, r, j, v):
+        k = ANC_KEYS[j]
+        fac = UNIDADES[self._u_tabla]["ff"] if k == "T" else 1.0
+        txt = f"{v * fac:.4g}"
+        if "e" in txt:
+            txt = f"{v * fac:.0f}"
+        it = QtWidgets.QTableWidgetItem(txt)
+        it.setData(QtCore.Qt.UserRole, float(v))
+        it.setData(QtCore.Qt.UserRole + 1, txt)
+        self.t_anc.setItem(r, j, it)
+
+    def _llenar_anc(self, lista):
+        t = self.t_anc
+        t.blockSignals(True)
+        t.setRowCount(0)
+        for r, a in enumerate(lista):
+            t.insertRow(r)
+            for j, k in enumerate(ANC_KEYS):
+                self._poner_celda_anc(r, j, a[k])
+        t.setHorizontalHeaderLabels(self._cols_anc(UNIDADES[self._u_tabla]))
+        t.blockSignals(False)
+
+    def _leer_anc(self):
+        out = []
+        t = self.t_anc
+        for r in range(t.rowCount()):
+            a = {}
+            for j, k in enumerate(ANC_KEYS):
+                it = t.item(r, j)
+                txt = it.text().strip().replace(",", ".")
+                if it.data(QtCore.Qt.UserRole + 1) == it.text() and it.data(QtCore.Qt.UserRole) is not None:
+                    a[k] = float(it.data(QtCore.Qt.UserRole))
+                else:
+                    a[k] = float(txt) / (UNIDADES[self._u_tabla]["ff"] if k == "T" else 1.0)
+            out.append(a)
+        return out
+
+    def agregar_anclaje(self):
+        try:
+            p = self.leer()
+        except Exception:
+            return
+        per = perfil_de({**p, "anc_usar": False})
+        dp = p["anc_dis"]
+        cab = TA.cabezas(per, dp)
+        x, y = cab[len(p["anc"]) % len(cab)] if cab else (0.0, 0.0)
+        ult = p["anc"][-1] if p["anc"] else None
+        a = dict(xh=x, yh=y, inc=dp["inc"], Lf=ult["Lf"] if ult else 8.0, Lb=ult["Lb"] if ult else 6.0,
+                 T=ult["T"] if ult else 200.0, sh=dp["sh"])
+        self._llenar_anc(p["anc"] + [a])
+        self.vista_previa()
+
+    def quitar_anclaje(self):
+        if self.t_anc.rowCount() > 0:
+            self.t_anc.removeRow(self.t_anc.rowCount() - 1)
+            self.vista_previa()
+
+    def _leer_dis(self):
+        return dict(inc=self.a_inc.value(), sv=self.a_sv.value(), d_cresta=self.a_dc.value(), d_pie=self.a_dp.value(),
+                    sh=self.a_sh.value(), D=self.a_D.value() / 1000.0,
+                    qs=self.a_qs.value() / UNIDADES[self._u_tabla]["fp"], FSb=self.a_FSb.value(),
+                    acero=self.a_acero.currentText(), margen=self.a_margen.value(), bloqueo=self.a_bloq.value(),
+                    Lb_min=TA.DISENO_DEFECTO["Lb_min"], Lb_max=TA.DISENO_DEFECTO["Lb_max"])
+
+    def _poner_dis(self, d):
+        d = {**TA.DISENO_DEFECTO, **d}
+        fp = UNIDADES[self._u_tabla]["fp"]
+        for w, v in ((self.a_inc, d["inc"]), (self.a_sv, d["sv"]), (self.a_dc, d["d_cresta"]), (self.a_dp, d["d_pie"]),
+                     (self.a_sh, d["sh"]), (self.a_D, d["D"] * 1000.0), (self.a_qs, d["qs"] * fp),
+                     (self.a_FSb, d["FSb"]), (self.a_margen, d["margen"]), (self.a_bloq, d["bloqueo"])):
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
+        self.a_acero.setCurrentText(d["acero"])
+
+    def disenar_anclajes(self):
+        self.calcular(modo="diseno")
+
     # --------------------------------------------------------------------------- lectura/escritura
     def leer(self):
         est = []
@@ -560,7 +788,8 @@ class Ventana(QtWidgets.QMainWindow):
                 "superficie": self.sup.currentText(), "metodo": self.metodo.currentText(),
                 "precision": self.prec.currentText(), "fmp": self.fmp.currentText(),
                 "circ": [self.xc.value(), self.yc.value(), self.Rc.value()], "poli": self._leer_pts(self.t_poli),
-                "fsreq": self.fsreq.value()}
+                "fsreq": self.fsreq.value(),
+                "anc_usar": self.anc_usar.isChecked(), "anc": self._leer_anc(), "anc_dis": self._leer_dis()}
 
     def cargar(self, p):
         for w in (self.unid, self.sup, self.metodo, self.prec, self.fmp, self.agua_modo):
@@ -587,6 +816,11 @@ class Ventana(QtWidgets.QMainWindow):
             w.blockSignals(False)
         for w in (self.unid, self.sup, self.metodo, self.prec, self.fmp, self.agua_modo):
             w.blockSignals(False)
+        self._poner_dis(p.get("anc_dis", TA.DISENO_DEFECTO))
+        self.anc_usar.blockSignals(True)
+        self.anc_usar.setChecked(bool(p.get("anc_usar", False)))
+        self.anc_usar.blockSignals(False)
+        self._llenar_anc(p.get("anc", []))
         self._refrescar_ayuda()
         self._visibilidad()
 
@@ -655,7 +889,15 @@ class Ventana(QtWidgets.QMainWindow):
         fin = [c.fondo for c in per.capas[:-1] if np.isscalar(c.fondo)]
         ymin = min([g[:, 1].min()] + fin)
         H = max(g[:, 1].max() - g[:, 1].min(), 1.0)
-        return g[0, 0], g[-1, 0], ymin - max(0.6 * H, 2.0), g[:, 1].max() + 0.25 * H
+        xa, xb = g[0, 0], g[-1, 0]
+        if per.anclajes:
+            sg = TA._sentido(per)
+            for a in per.anclajes:
+                L = a.Lf + a.Lb
+                xe = a.xh - sg * np.cos(np.radians(a.inc)) * L
+                ye = a.yh - np.sin(np.radians(a.inc)) * L
+                xa, xb, ymin = min(xa, xe - 5.5), max(xb, xe + 5.5), min(ymin, ye - 1.0)
+        return xa, xb, ymin - max(0.6 * H, 2.0) * (0.3 if per.anclajes else 1.0), g[:, 1].max() + 0.25 * H
 
     def _dibujar_perfil(self, ax, per, p):
         xa, xb, yb_, yt_ = self._extension(per)
@@ -684,7 +926,26 @@ class Ventana(QtWidgets.QMainWindow):
         ax.set_xlabel("x (m)")
         ax.set_ylabel("cota y (m)")
         ax.grid(alpha=.25)
+        self._dibujar_anclajes(ax, per)
         ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.36), fontsize=8)
+
+    def _dibujar_anclajes(self, ax, per):
+        if not per.anclajes:
+            return
+        U = self.U
+        uf = U["f"].split("/")[0]
+        sg = TA._sentido(per)
+        for k, a in enumerate(per.anclajes):
+            ux, uy = -sg * np.cos(np.radians(a.inc)), -np.sin(np.radians(a.inc))
+            xf, yf = a.xh + ux * a.Lf, a.yh + uy * a.Lf
+            xe, ye = xf + ux * a.Lb, yf + uy * a.Lb
+            ax.plot([a.xh, xf], [a.yh, yf], color="#1f4fa8", lw=1.6, zorder=8, solid_capstyle="butt",
+                    label="Anclaje: longitud libre" if k == 0 else None)
+            ax.plot([xf, xe], [yf, ye], color="#0b2a66", lw=4.5, zorder=8, solid_capstyle="butt",
+                    label="Anclaje: bulbo" if k == 0 else None)
+            ax.plot([a.xh], [a.yh], "s", color="#0b2a66", ms=4.5, zorder=9)
+            ax.text(xe - 0.5 * ux, ye - 0.5 * uy, f"{a.T * U['ff']:.4g} {uf}", fontsize=6.5, color="#0b2a66",
+                    ha="right" if sg > 0 else "left", va="center", zorder=9)
 
     def _dibujar_superficie(self, ax, per, sup, color, d=None, slices=False):
         rng = _tramo_dentro(per, sup)
@@ -716,6 +977,14 @@ class Ventana(QtWidgets.QMainWindow):
         ax = fig.add_subplot(111)
         self._dibujar_perfil(ax, per, p)
         self._dibujar_superficie(ax, per, r["sup"], "#c00000", r["d"], slices=True)
+        if r.get("sup_sin") is not None and per.anclajes and r["sup_sin"].tipo == "circulo":
+            s0 = r["sup_sin"]
+            rg = _tramo_dentro(per, s0)
+            if rg is not None:
+                xx = np.linspace(rg[0], rg[1], 150)
+                ax.plot(xx, s0.yb(xx), "--", color="#555555", lw=1.6, zorder=7,
+                        label=f"Superficie crítica sin anclajes (FS = {r['F_sin']:.3f})" if r.get("F_sin") else None)
+                ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.36), fontsize=8)
         ref = self._F_ref(r)
         tipo = "no circular" if r["sup"].tipo == "poligonal" else "circular"
         Fm = ref[1]
@@ -751,8 +1020,12 @@ class Ventana(QtWidgets.QMainWindow):
         ax = fig.add_subplot(111)
         if r["malla"] is not None:
             xs, ys, Fm_ = r["malla"]
-            cs = ax.contourf(xs, ys, np.ma.masked_invalid(Fm_), levels=18, cmap="viridis_r")
-            fig.colorbar(cs, ax=ax, label="FS mínimo por centro (Bishop)")
+            Zm = np.ma.masked_invalid(np.asarray(Fm_, float))
+            fmin = float(Zm.min())
+            tope = max(2.0 * fmin, fmin + 0.5)           # los centros muy desfavorables saturan el color
+            cs = ax.contourf(xs, ys, np.ma.masked_invalid(np.clip(Zm.filled(np.nan), None, tope)),
+                             levels=np.linspace(fmin, tope, 19), cmap="viridis_r", extend="neither")
+            fig.colorbar(cs, ax=ax, label=f"FS mínimo por centro (Bishop, tope {tope:.2f})")
             c = r["circ"]
             ax.plot([c.xc], [c.yc], "r*", ms=14, label=f"Centro crítico  R = {c.R:.1f} m")
             ax.plot(per.ground[:, 0], per.ground[:, 1], "k-", lw=1.5)
@@ -773,6 +1046,7 @@ class Ventana(QtWidgets.QMainWindow):
         self.cb_dov.setCurrentText("Spencer" if "Spencer" in nombres else (nombres[0] if nombres else ""))
         self.cb_dov.blockSignals(False)
         self.llenar_dovelas()
+        self.llenar_anclajes()
         self.resumen.setPlainText(self.texto_resumen(r))
 
     def _F_ref(self, r):
@@ -812,12 +1086,80 @@ class Ventana(QtWidgets.QMainWindow):
                 self.t_dov.setItem(j, k, QtWidgets.QTableWidgetItem(txt))
         self.t_dov.resizeColumnsToContents()
 
+    def llenar_anclajes(self):
+        r = self.r
+        t = self.t_ares
+        filas = r.get("anc_filas") if r else None
+        if not filas:
+            t.setRowCount(0)
+            t.setColumnCount(0)
+            self.txt_anc.setPlainText("Sin anclajes en este análisis. Marque «Incluir los anclajes…» en el panel "
+                                      "izquierdo o use «Diseñar anclajes para el FS requerido».")
+            return
+        U = self.U
+        uf, ff = self._uf(U), U["ff"]
+        cols = ["N.º", "x cabeza (m)", "Cota cabeza (m)", "Incl. (°)", "L libre (m)", "L bulbo (m)", "L total (m)",
+                f"Td diseño ({uf})", f"Tensado ({uf})", f"Prueba 1.33Td ({uf})", "Tendón", "Ø perf. (mm)",
+                "Sep. horiz. (m)", f"Carga por m ({U['f']})", "FS adherencia", "Uso del acero"]
+        t.setColumnCount(len(cols))
+        t.setHorizontalHeaderLabels(cols)
+        t.setRowCount(len(filas))
+        for i, f in enumerate(filas):
+            vals = [f["n"], f"{f['xh']:.2f}", f"{f['yh']:.2f}", f"{f['inc']:.1f}", f"{f['Lf']:.1f}", f"{f['Lb']:.1f}",
+                    f"{f['L']:.1f}", f"{f['Td'] * ff:.4g}", f"{f['P0'] * ff:.4g}", f"{f['Pt'] * ff:.4g}", f["acero"],
+                    f"{f['D'] * 1000:.0f}", f"{f['sh']:.2f}", f"{f['T_m'] * ff:.4g}", f"{f['fsb']:.2f}",
+                    f"{f['util'] * 100:.0f} %"]
+            for j, v in enumerate(vals):
+                t.setItem(i, j, QtWidgets.QTableWidgetItem(str(v)))
+        t.resizeColumnsToContents()
+        self.txt_anc.setPlainText(self.texto_anclajes(r))
+
+    def texto_diseno(self, r):
+        return INF.texto_diseno(r, self.U)
+
+    def texto_anclajes(self, r):
+        U = self.U
+        uf, ff = self._uf(U), U["ff"]
+        filas = r["anc_filas"]
+        L = []
+        dis = r.get("diseno")
+        if dis:
+            L.append(self.texto_diseno(r))
+            L.append("")
+        if r.get("F_sin") is not None:
+            ref = self._F_ref(r)
+            L.append(f"Factor de seguridad sin anclajes ({r['m_sin']}): {r['F_sin']:.3f}")
+            L.append(f"Factor de seguridad con anclajes ({ref[0]}): {ref[1]:.3f}   (requerido {self.fsreq.value():g})")
+        Tm = sum(f["T_m"] for f in filas)
+        L.append(f"Anclajes: {len(filas)} filas en el plano;  fuerza total aportada por metro de talud: "
+                 f"{Tm * ff:.4g} {U['f']}")
+        Ls = [f["L"] for f in filas]
+        L.append(f"Longitud total: de {min(Ls):.1f} a {max(Ls):.1f} m;  tensado (bloqueo): "
+                 f"{filas[0]['P0'] * ff:.4g} {uf};  prueba: {filas[0]['Pt'] * ff:.4g} {uf};  tendón: {filas[0]['acero']}")
+        for f in filas:
+            if f["s_sup"] is not None:
+                L.append(f"  Anclaje {f['n']}: la superficie crítica está a {f['s_sup']:.1f} m de la cabeza; "
+                         f"longitud libre {f['Lf']:.1f} m; bulbo {f['Lb']:.1f} m")
+        av = list(dis["avisos"]) if dis else []
+        av += [a for a in r.get("anc_avisos", []) if a not in av]
+        if av:
+            L.append("")
+            L.append("AVISOS")
+            L += ["  • " + a for a in av]
+        L.append("")
+        L.append("NOTAS")
+        L.append("  • Prediseño: confirme la adherencia qs con ensayos de arrancamiento y el tendón con el proveedor.")
+        L.append("  • No se diseña la placa de apoyo, la protección contra corrosión ni la estabilidad del grupo.")
+        return "\n".join(L)
+
     def _reevaluar(self, *_):
         if self.r is not None:
             self._redibujar()
 
     # ------------------------------------------------------------------------------- cálculo
-    def calcular(self):
+    def calcular(self, *_, modo="calc"):
+        if not isinstance(modo, str):
+            modo = "calc"
         try:
             p = self.leer()
         except Exception as ex:
@@ -830,10 +1172,12 @@ class Ventana(QtWidgets.QMainWindow):
         self.b_calc.setEnabled(False)
         self.b_cancel.setEnabled(True)
         self.barra.setValue(0)
-        self.statusBar().showMessage("Buscando la superficie crítica…")
+        self.b_dis.setEnabled(False)
+        self.statusBar().showMessage("Diseñando anclajes (puede tardar 1–2 min)…" if modo == "diseno"
+                                     else "Buscando la superficie crítica…")
         self.t0 = time.time()
         self.hilo = QtCore.QThread()
-        self.worker = Worker(p)
+        self.worker = Worker(p, modo)
         self.worker.moveToThread(self.hilo)
         self.hilo.started.connect(self.worker.run)
         self.worker.progreso.connect(lambda i, n: self.barra.setValue(int(100 * i / n)))
@@ -849,6 +1193,7 @@ class Ventana(QtWidgets.QMainWindow):
             self.statusBar().showMessage("Cancelando…")
 
     def en_error(self, txt):
+        self.b_dis.setEnabled(True)
         self.b_calc.setEnabled(True)
         self.b_cancel.setEnabled(False)
         self.statusBar().showMessage("Error")
@@ -856,12 +1201,24 @@ class Ventana(QtWidgets.QMainWindow):
 
     def en_fin(self, r):
         self.b_calc.setEnabled(True)
+        self.b_dis.setEnabled(True)
         self.b_cancel.setEnabled(False)
         self.barra.setValue(100)
         self.r = r
+        dis = r.get("diseno")
+        if dis is not None and r["p"].get("anc"):
+            self._poner_dis(r["p"]["anc_dis"])
+            self._llenar_anc(r["p"]["anc"])
+            self.anc_usar.blockSignals(True)
+            self.anc_usar.setChecked(True)
+            self.anc_usar.blockSignals(False)
         self._redibujar()
+        self.vista_previa()
         self.tabs.setCurrentIndex(1)
         self.statusBar().showMessage(f"Terminado en {r['t']:.1f} s")
+        if dis is not None and not getattr(self, "_silencio", False):
+            QtWidgets.QMessageBox.information(self, "Diseño de anclajes", self.texto_diseno(r) + (
+                "\n\nAvisos:\n• " + "\n• ".join(dis["avisos"]) if dis["avisos"] else ""))
 
     # -------------------------------------------------------------------------------- textos
     def texto_resumen(self, r):
@@ -895,6 +1252,19 @@ class Ventana(QtWidgets.QMainWindow):
             extra = f"   (λ = {rs['lam']:.3f})" if rs.get("lam") is not None else ""
             extra += f"   [{rs['aviso'].strip()}]" if rs["aviso"] else ""
             L.append(f"  {mt:<22} {v}{extra}")
+        if r.get("anc_filas"):
+            filas = r["anc_filas"]
+            uf, ff = self._uf(U), U["ff"]
+            L.append("")
+            L.append("ANCLAJES PRETENSADOS")
+            if r.get("F_sin") is not None:
+                L.append(f"  FS sin anclajes ({r['m_sin']}): {r['F_sin']:.3f}")
+            L.append(f"  {len(filas)} anclajes por sección; carga de diseño Td = {filas[0]['Td'] * ff:.4g} {uf}; "
+                     f"tensado {filas[0]['P0'] * ff:.4g} {uf}; separación horizontal {filas[0]['sh']:.2f} m; "
+                     f"tendón: {filas[0]['acero']}")
+            L.append("   N.º   cota(m)   L libre   L bulbo   L total")
+            for f in filas:
+                L.append(f"  {f['n']:>3}   {f['yh']:>7.2f}   {f['Lf']:>7.1f}   {f['Lb']:>7.1f}   {f['L']:>7.1f}")
         L.append("")
         ok = Fm is not None and Fm >= self.fsreq.value()
         L.append(f"Referencia ({m}): FS = {Fm:.3f}   |   FS requerido = {self.fsreq.value():g}   →   "
@@ -905,7 +1275,7 @@ class Ventana(QtWidgets.QMainWindow):
         if r["malla"] is not None and r["circ"] is not None:
             xs, ys, _ = r["malla"]
             c = r["circ"]
-            borde = (c.xc <= xs[0] + 1e-9 or c.xc >= xs[-1] - 1e-9 or c.yc <= ys[0] + 1e-9 or c.yc >= ys[-1] - 1e-9)
+            borde = (c.xc <= xs[0] + 1e-9 or c.xc >= xs[-1] - 1e-9 or abs(c.yc - ys[0]) <= 1e-9 or c.yc >= ys[-1] - 1e-9)
             if borde:
                 L.append("ATENCIÓN: el centro crítico quedó en el borde de la malla de búsqueda; use precisión «Fina» "
                          "o amplíe el terreno.")
@@ -914,7 +1284,7 @@ class Ventana(QtWidgets.QMainWindow):
         L.append("  • Los métodos rigurosos (Spencer, Morgenstern–Price) cumplen equilibrio de fuerzas y de momentos.")
         L.append("  • Fellenius y Janbu simplificado suelen dar valores menores (conservadores).")
         L.append("  • Presión de poros: hidrostática vertical bajo la freática (algo conservadora con flujo en el talud).")
-        L.append("  • No incluye sismo, sobrecargas, refuerzos ni grietas de tracción (v0.1).")
+        L.append("  • No incluye sismo, sobrecargas ni grietas de tracción (v0.3).")
         L.append(f"  • Tiempo de cálculo: {r['t']:.1f} s")
         return "\n".join(L)
 
@@ -964,17 +1334,105 @@ class Ventana(QtWidgets.QMainWindow):
                         f"\"{rs['aviso'].strip()}\"\n")
         self.statusBar().showMessage(f"Resultados exportados en {carpeta}")
 
+    # ------------------------------------------------------------------ informe y exportación de datos
+    def _meta(self, preguntar=True):
+        cfg = QtCore.QSettings("TEQNIA", APP)
+        campos = [("proyecto", "Proyecto"), ("ubicacion", "Ubicación"), ("cliente", "Cliente"),
+                  ("elaboro", "Elaborado por")]
+        meta = {k: cfg.value("meta/" + k, "") for k, _ in campos}
+        meta["observaciones"] = ""
+        if not preguntar:
+            return meta
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Datos del informe")
+        dlg.setMinimumWidth(460)
+        fl = QtWidgets.QFormLayout(dlg)
+        ed = {}
+        for k, et in campos:
+            ed[k] = QtWidgets.QLineEdit(meta[k])
+            fl.addRow(et, ed[k])
+        obs = QtWidgets.QPlainTextEdit()
+        obs.setPlaceholderText("Observaciones o comentarios que se incluirán al final del informe (opcional)")
+        obs.setFixedHeight(90)
+        fl.addRow("Observaciones", obs)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        fl.addRow(bb)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        for k, _ in campos:
+            meta[k] = ed[k].text().strip()
+            cfg.setValue("meta/" + k, meta[k])
+        meta["observaciones"] = obs.toPlainText().strip()
+        return meta
+
+    def _imagenes(self, carpeta):
+        imgs = {}
+        for clave, canv in (("geometria", self.c_geo), ("critica", self.c_res), ("metodos", self.c_met),
+                            ("malla", self.c_malla)):
+            ruta = os.path.join(carpeta, clave + ".png")
+            canv.fig.savefig(ruta, dpi=170, facecolor="white", bbox_inches="tight")
+            imgs[clave] = ruta
+        return imgs
+
+    def _hay_resultado(self):
+        if self.r is None:
+            QtWidgets.QMessageBox.information(self, APP, "Primero ejecute un cálculo.")
+            return False
+        return True
+
+    def exportar_excel(self, ruta=None, meta=None):
+        if not self._hay_resultado():
+            return
+        if not ruta or isinstance(ruta, bool):
+            ruta, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Exportar datos a Excel", "datos_taludes.xlsx",
+                                                            "Libro de Excel (*.xlsx)")
+        if not ruta:
+            return
+        try:
+            INF.exportar_excel(ruta, self.r, self.U, self.fsreq.value(), self._F_ref(self.r),
+                               meta if meta is not None else self._meta(False), APP, VERSION)
+        except Exception as ex:
+            QtWidgets.QMessageBox.critical(self, APP, f"No se pudo escribir el archivo:\n{ex}")
+            return
+        self.statusBar().showMessage(f"Datos exportados en {ruta}")
+
+    def informe(self, formato="pdf", ruta=None, meta=None):
+        if not self._hay_resultado():
+            return
+        if meta is None:
+            meta = self._meta(True)
+            if meta is None:
+                return
+        if not ruta or isinstance(ruta, bool):
+            filtro = "Documento PDF (*.pdf)" if formato == "pdf" else "Documento de Word (*.docx)"
+            ruta, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Guardar informe", f"informe_talud.{formato}", filtro)
+        if not ruta:
+            return
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                imgs = self._imagenes(tmp)
+                bloques = INF.construir_bloques(self.r, self.U, self.fsreq.value(), self._F_ref(self.r), meta, imgs,
+                                                APP, VERSION)
+                (INF.informe_pdf if formato == "pdf" else INF.informe_docx)(ruta, bloques, APP, VERSION)
+        except Exception as ex:
+            QtWidgets.QMessageBox.critical(self, APP, f"No se pudo generar el informe:\n{ex}")
+            return
+        self.statusBar().showMessage(f"Informe guardado en {ruta}")
+
     def limitaciones(self):
         QtWidgets.QMessageBox.information(self, "Alcance y limitaciones", (
             "• Equilibrio límite 2D (deformación plana), esfuerzos efectivos, estratos horizontales.\n"
             "• Superficies circulares y poligonales; búsqueda automática del FS mínimo.\n"
             "• Agua: superficie freática (u hidrostática vertical) o coeficiente ru.\n"
-            "• No incluye (v0.1): sismo pseudoestático, sobrecargas, refuerzos, grietas de tracción, flujo\n"
+            "• Anclajes pretensados: prediseño (carga, longitudes, tendón); no incluye otros refuerzos.\n"
+            "• No incluye (v0.3): sismo pseudoestático, sobrecargas, grietas de tracción, flujo\n"
             "  transitorio ni reducción de resistencia por elementos finitos.\n"
             "• Para arcilla no drenada use c = su y φ = 0."))
 
 
-def autotest(salida, proyecto=None):
+def autotest(salida, proyecto=None, modo="calc"):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     w = Ventana()
@@ -984,7 +1442,8 @@ def autotest(salida, proyecto=None):
             w.cargar(json.load(f))
         w.vista_previa()
     w.show()
-    w.calcular()
+    w._silencio = True
+    w.calcular(modo=modo)
     t0 = time.time()
     while w.r is None and time.time() - t0 < 600:
         app.processEvents()
@@ -994,7 +1453,12 @@ def autotest(salida, proyecto=None):
     if w.r is None:
         return 1
     w.exportar(salida)
-    for i, nombre in enumerate(("geometria", "critica", "metodos", "malla", "dovelas", "resumen", "info")):
+    meta = dict(proyecto="Proyecto de prueba", ubicacion="Guatemala", cliente="Cliente", elaboro="TEQNIA",
+                observaciones="Prueba automática.")
+    w.exportar_excel(os.path.join(salida, "datos_taludes.xlsx"), meta)
+    w.informe("pdf", os.path.join(salida, "informe_talud.pdf"), meta)
+    w.informe("docx", os.path.join(salida, "informe_talud.docx"), meta)
+    for i, nombre in enumerate(("geometria", "critica", "metodos", "malla", "dovelas", "anclajes", "resumen", "info")):
         w.tabs.setCurrentIndex(i)
         app.processEvents()
         w.grab().save(os.path.join(salida, f"captura_{i+1}_{nombre}.png"))
@@ -1003,6 +1467,11 @@ def autotest(salida, proyecto=None):
 
 
 def main():
+    if "--autotest-anclajes" in sys.argv:
+        i = sys.argv.index("--autotest-anclajes")
+        salida = sys.argv[i + 1] if len(sys.argv) > i + 1 else "autotest_salida"
+        proyecto = sys.argv[i + 2] if len(sys.argv) > i + 2 else None
+        sys.exit(autotest(salida, proyecto, "diseno"))
     if "--autotest" in sys.argv:
         i = sys.argv.index("--autotest")
         salida = sys.argv[i + 1] if len(sys.argv) > i + 1 else "autotest_salida"

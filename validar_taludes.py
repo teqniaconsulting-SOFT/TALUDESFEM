@@ -2,8 +2,9 @@
 import numpy as np
 
 from taludes_busqueda import bishop_rapido, buscar_circular, buscar_poligonal
-from taludes_le import (Capa, Circulo, Perfil, Poligonal, METODOS, analizar, analizar_metodo, barrido, crear_dovelas,
-                        _tramo_dentro)
+from taludes_le import (Anclaje, Capa, Circulo, Perfil, Poligonal, METODOS, analizar, analizar_metodo, barrido,
+                        crear_dovelas, fuerzas_anclajes, F_momentos, _tramo_dentro)
+import taludes_anclajes as TA
 
 OK = True
 
@@ -82,5 +83,90 @@ mejora = 1 - rp["F"] / rc["F"]
 bien = rp["F"] <= rc["F"] + 1e-9
 OK &= bien
 print(f"  [{'OK' if bien else 'FALLA'}] FS circular crítico {rc['F']:.3f};  no circular {rp['F']:.3f} ({mejora * 100:.1f} % menor)")
+
+print("G) Anclajes pretensados")
+gA = np.array([[0, 10], [20, 10], [40, 0], [65, 0]], float)
+capA = [Capa("a", 15, 22, 18, 19.5, -4.0), Capa("b", 30, 30, 19, 20.5, None)]
+aguaA = np.array([[0, 6], [20, 5], [60, 0], [65, 0]], float)
+cA = Circulo(34.37, 18.53, 19.36)
+
+
+def perfil_anc(T, espejo=False, Lf=(12, 10), Lb=8.0):
+    gg, aa = gA.copy(), aguaA.copy()
+    anc = [Anclaje(26, 7.0, 15, Lf[0], Lb, T, 2.5), Anclaje(33, 3.5, 15, Lf[1], Lb, T, 2.5)]
+    if espejo:
+        gg[:, 0] *= -1
+        gg = gg[::-1]
+        aa[:, 0] *= -1
+        aa = aa[::-1]
+        anc = [Anclaje(-a.xh, a.yh, a.inc, a.Lf, a.Lb, a.T, a.sh) for a in anc]
+    pp = Perfil(gg, capA, aa)
+    pp.anclajes = anc
+    return pp
+
+
+Fsin = analizar(Perfil(gA, capA, aguaA), cA, ["Spencer"], 60)[1]["Spencer"]["F"]
+F0a = analizar(perfil_anc(0.0), cA, ["Spencer"], 60)[1]["Spencer"]["F"]
+chk("G1) Anclajes con T = 0 equivalen a no tener anclajes", F0a, Fsin, 1e-9)
+dA = crear_dovelas(perfil_anc(500.0), cA, 60)
+chk("G2) Bishop con anclajes: forma cerrada = formulación general", bishop_rapido(dA), F_momentos(np.zeros(dA.n + 1), dA, 1.3), 1e-6)
+Fa = analizar(perfil_anc(500.0), cA, ["Spencer"], 60)[1]["Spencer"]["F"]
+Fb = analizar(perfil_anc(500.0, True), Circulo(-34.37, 18.53, 19.36), ["Spencer"], 60)[1]["Spencer"]["F"]
+chk("G3) Invariancia al espejo con anclajes", Fb, Fa, 1e-9)
+# equilibrio global con anclajes (Spencer)
+dd, rr = analizar(perfil_anc(500.0), cA, ["Spencer"], 60)
+det = rr["Spencer"]["det"]
+sa_, ca_ = np.sin(dd.alpha), np.cos(dd.alpha)
+Nt_, S_ = det["Np"] + dd.ul, det["S"]
+Ox, Oy = dd.O
+res_fx = abs(np.sum(Nt_ * sa_ - S_ * ca_ + dd.Qx)) / dd.W.sum()
+res_fy = abs(np.sum(-dd.W + Nt_ * ca_ + S_ * sa_ + dd.Qy)) / dd.W.sum()
+res_m = abs(np.sum(dd.W * (Ox - dd.xm) + (dd.xm - Ox) * Nt_ * ca_ - (dd.yb - Oy) * Nt_ * sa_
+                   + S_ * ((dd.xm - Ox) * sa_ + (dd.yb - Oy) * ca_)) + dd.Mq) / (dd.W.sum() * (dd.x1 - dd.x0))
+bien = max(res_fx, res_fy, res_m) < 1e-9
+OK &= bien
+print(f"  [{'OK' if bien else 'FALLA'}] G4) Equilibrio global (ΣFx, ΣFy, ΣM) con anclajes: residuos {res_fx:.1e}, {res_fy:.1e}, {res_m:.1e}")
+Ts = [0, 100, 300, 600]
+Fs_ = [analizar(perfil_anc(t), cA, ["Spencer"], 60)[1]["Spencer"]["F"] for t in Ts]
+bien = all(Fs_[i] < Fs_[i + 1] for i in range(3))
+OK &= bien
+print(f"  [{'OK' if bien else 'FALLA'}] G5) FS crece con la carga: " + ", ".join(f"{x:.3f}" for x in Fs_))
+# G6: comprobación independiente, arcilla φ = 0 (F = c·L·R / momento actuante), un anclaje horizontal-inclinado
+gC = np.array([[0, 10], [20, 10], [40, 0], [70, 0]], float)
+perC = Perfil(gC, [Capa("arcilla", 40.0, 0.0, 18, 18, None)])
+perC.anclajes = [Anclaje(30, 5.0, 20, 15.0, 6.0, 300.0, 2.0)]
+cC = Circulo(30.0, 22.0, 24.0)
+x0c, x1c = _tramo_dentro(perC, cC)
+xx = np.linspace(x0c, x1c, 20001)
+Wm = np.trapezoid(18 * (perC.yg(xx) - cC.yb(xx)) * (cC.xc - xx), xx)               # momento de los pesos respecto al centro
+th0, th1 = np.arctan2(cC.yb(x0c) - cC.yc, x0c - cC.xc), np.arctan2(cC.yb(x1c) - cC.yc, x1c - cC.xc)
+Larc = cC.R * abs(th1 - th0)
+fa = fuerzas_anclajes(perC, cC, x0c, x1c, 1.0)[0]
+Mq_ = (fa["xq"] - cC.xc) * fa["Qy"] - (fa["yq"] - cC.yc) * fa["Qx"]
+Fexp = 40.0 * Larc * cC.R / (Wm + Mq_)
+Fc = analizar(perC, cC, ["Bishop simplificado", "Spencer"], 120)[1]
+chk("G6) φ = 0 con anclaje: Bishop frente a F = c·L·R/(M_pesos + M_anclaje)", Fc["Bishop simplificado"]["F"], Fexp, 2e-3)
+# G7: el factor de adherencia disminuye linealmente dentro del bulbo y es 0 después del extremo
+sc0 = TA.distancia_a_superficie(perC, cC, 30, 5.0, 20)
+fac = []
+for Lf_ in (sc0 + 1.0, sc0 - 1.5, sc0 - 7.0):
+    perC.anclajes = [Anclaje(30, 5.0, 20, Lf_, 6.0, 300.0, 2.0)]
+    ff_ = fuerzas_anclajes(perC, cC, x0c, x1c, 1.0)
+    fac.append(ff_[0]["factor"] if ff_ else 0.0)
+bien = abs(fac[0] - 1.0) < 1e-9 and abs(fac[1] - (6.0 - 1.5) / 6.0) < 1e-6 and fac[2] == 0.0
+OK &= bien
+print(f"  [{'OK' if bien else 'FALLA'}] G7) Factor de aporte: libre = 1, a 1.5 m dentro del bulbo de 6 m = 0.75, tras el extremo = 0 -> "
+      + ", ".join(f"{x:.3f}" for x in fac))
+# G8: diseño automático
+perD = Perfil(np.array([[0, 10], [20, 10], [40, 0], [65, 0]], float), [Capa("a", 8, 22, 18, 19.5, None)])
+rD = TA.disenar(perD, dict(sv=3.0, sh=3.0, qs=200.0), 1.5)
+okD = rD["ok"] and rD["F"] >= 1.5 - 1e-9
+filasD, _ = TA.resumen_anclajes(perD, rD["anclajes"], rD["dp"], rD["circ"])
+libres = all(f["Lf"] >= f["s_sup"] + rD["dp"]["margen"] - 0.05 for f in filasD if f["s_sup"] is not None)
+rV = buscar_circular(TA.con_anclajes(perD, rD["anclajes"]), "Bishop simplificado", nx=26, ny=20, nR=16)
+bien = okD and libres and rV["F"] >= 1.5 - 0.02
+OK &= bien
+print(f"  [{'OK' if bien else 'FALLA'}] G8) Diseño automático: FS sin anclajes {rD['F0']:.3f}; {len(rD['anclajes'])} anclajes de "
+      f"Td = {rD['T']:.0f} kN -> FS {rD['F']:.3f} (verificación con búsqueda fina {rV['F']:.3f}); bulbo más allá de la superficie: {libres}")
 
 print("\nRESULTADO GLOBAL:", "TODO CORRECTO" if OK else "HAY FALLAS")
