@@ -5,6 +5,7 @@ from taludes_busqueda import bishop_rapido, buscar_circular, buscar_poligonal
 from taludes_le import (Anclaje, Capa, Circulo, Perfil, Poligonal, METODOS, analizar, analizar_metodo, barrido,
                         crear_dovelas, fuerzas_anclajes, F_momentos, _tramo_dentro)
 import taludes_anclajes as TA
+import taludes_sismo as SIS
 
 OK = True
 
@@ -168,5 +169,65 @@ bien = okD and libres and rV["F"] >= 1.5 - 0.02
 OK &= bien
 print(f"  [{'OK' if bien else 'FALLA'}] G8) Diseño automático: FS sin anclajes {rD['F0']:.3f}; {len(rD['anclajes'])} anclajes de "
       f"Td = {rD['T']:.0f} kN -> FS {rD['F']:.3f} (verificación con búsqueda fina {rV['F']:.3f}); bulbo más allá de la superficie: {libres}")
+
+print("H) Sismo pseudo-estático (AGIES): kh·W horizontal y kv·W vertical en el centroide de cada dovela")
+gH = np.array([[0, 10], [20, 10], [40, 0], [70, 0]], float)
+capH = [Capa("a", 12, 28, 19, 19, None)]
+supH = Poligonal(np.array([10.0, 40.0]), np.array([10.0, 0.0]))
+psi = np.arctan(10 / 30)
+WH = 50.0 * 19.0                          # triángulo (10,10)-(20,10)-(40,0): área 50 m², γ = 19 kN/m³
+LH = float(np.hypot(30, 10))
+for kh_, kv_ in ((0.0, 0.0), (0.15, 0.0), (0.30, 0.0), (0.20, 0.10)):
+    Wv = WH * (1 - kv_)
+    Fcul = (12 * LH + (Wv * np.cos(psi) - kh_ * WH * np.sin(psi)) * np.tan(np.radians(28))) / (Wv * np.sin(psi) + kh_ * WH * np.cos(psi))
+    FH = analizar(Perfil(gH, capH, None, 0.0, kh=kh_, kv=kv_), supH, ["Spencer", "Janbu simplificado"], 60)[1]
+    chk(f"H1) Cuña plana (Culmann) kh = {kh_:g}, kv = {kv_:g}: Spencer", FH["Spencer"]["F"], Fcul, 1e-4)
+chk("H1b) Cuña plana kh = 0.3: Janbu simplificado", analizar(Perfil(gH, capH, None, 0.0, kh=0.3), supH, ["Janbu simplificado"], 60)[1]["Janbu simplificado"]["F"],
+    (12 * LH + (WH * np.cos(psi) - 0.3 * WH * np.sin(psi)) * np.tan(np.radians(28))) / (WH * np.sin(psi) + 0.3 * WH * np.cos(psi)), 1e-4)
+# H2: arcilla φ = 0, círculo: F = c·L·R / (ΣW·(Ox − x) + kh·ΣW·(Oy − yc))
+cH = Circulo(35, 28, 30)
+perH = Perfil(gH, [Capa("arcilla", 40, 0, 18, 18, None)], None, 0.0, kh=0.20)
+dH = crear_dovelas(perH, cH, 200)
+OxH, OyH = dH.O
+FexH = np.sum(dH.c * dH.l) * cH.R / (np.sum(dH.W * (OxH - dH.xm)) + 0.20 * np.sum(dH.W * (OyH - 0.5 * (dH.yb + dH.yt))))
+rH = analizar(perH, cH, ["Bishop simplificado", "Fellenius", "Spencer"], 200)[1]
+chk("H2) φ = 0 con kh = 0.2: Bishop frente al equilibrio de momentos", rH["Bishop simplificado"]["F"], FexH, 1e-3)
+chk("H2b) φ = 0 con kh = 0.2: Spencer frente al equilibrio de momentos", rH["Spencer"]["F"], FexH, 1e-3)
+chk("H2c) φ = 0 con kh = 0.2: Fellenius (momentos) frente al equilibrio de momentos", rH["Fellenius"]["F"], FexH, 1e-3)
+# H3: invariancia al espejo, equilibrio global y monotonía
+perS = Perfil(np.array([[0, 10], [20, 10], [40, 0], [70, 0]], float), [Capa("a", 8, 22, 18, 19.5, None)], None, 0.0, kh=0.2)
+perSm = perS.espejo()
+cS = Circulo(30, 26, 24)
+cSm = Circulo(-30, 26, 24)
+chk("H3) Invariancia al espejo con sismo (Spencer)", analizar(perSm, cSm, ["Spencer"], 80)[1]["Spencer"]["F"],
+    analizar(perS, cS, ["Spencer"], 80)[1]["Spencer"]["F"], 1e-6)
+dS, rS = analizar(perS, cS, ["Spencer"], 80)
+det = rS["Spencer"]["det"]
+sa_, ca_ = np.sin(dS.alpha), np.cos(dS.alpha)
+Nt_, S_ = det["Np"] + dS.ul, det["S"]
+fx = abs(np.sum(Nt_ * sa_ - S_ * ca_ + dS.Qx)) / dS.W.sum()
+fy = abs(np.sum(-dS.W + Nt_ * ca_ + S_ * sa_ + dS.Qy)) / dS.W.sum()
+OxS, OyS = dS.O
+mm = abs(np.sum(dS.W * (OxS - dS.xm) + (dS.xm - OxS) * Nt_ * ca_ - (dS.yb - OyS) * Nt_ * sa_
+                + S_ * ((dS.xm - OxS) * sa_ + (dS.yb - OyS) * ca_)) + dS.Mq) / (dS.W.sum() * (dS.x1 - dS.x0))
+bien = max(fx, fy, mm) < 1e-9
+OK &= bien
+print(f"  [{'OK' if bien else 'FALLA'}] H4) Equilibrio global con sismo: residuos {fx:.1e}, {fy:.1e}, {mm:.1e}")
+Fk = [analizar(Perfil(perS.ground, perS.capas, None, 0.0, kh=k_), cS, ["Spencer"], 60)[1]["Spencer"]["F"] for k_ in (0, 0.1, 0.2, 0.3)]
+bien = all(Fk[i] > Fk[i + 1] for i in range(3))
+OK &= bien
+print(f"  [{'OK' if bien else 'FALLA'}] H5) FS decrece al aumentar kh: " + ", ".join(f"{x:.3f}" for x in Fk))
+# H6: parámetros AGIES
+q = SIS.calcular(dict(modo=SIS.MODOS[0], sismo="Severo (5 % en 50 años)", Scr=1.5, Fa=1.0, Na=1.0, fkh=0.5))
+chk("H6) AGIES: Scs = 1.5 g, Kd = 0.80 -> Scd = 1.20 g -> AMSd = 0.40·Scd = 0.48 g -> kh = 0.5·AMSd", q["kh"], 0.5 * 0.40 * 0.80 * 1.5, 1e-12)
+# H7: el diseño de anclajes con sismo cumple FS sísmico
+perQ = Perfil(np.array([[0, 10], [20, 10], [40, 0], [65, 0]], float), [Capa("a", 8, 22, 18, 19.5, None)], None, 0.0, kh=0.15)
+FQ0 = buscar_circular(perQ, "Bishop simplificado", **TA.BUSQ_RAPIDA)["F"]
+rQ = TA.disenar(perQ, dict(sv=3.0, sh=3.0, qs=200.0), 1.10)
+rQv = buscar_circular(TA.con_anclajes(perQ, rQ["anclajes"]), "Bishop simplificado", nx=26, ny=20, nR=16)
+bien = rQ["ok"] and rQv["F"] >= 1.10 - 0.02
+OK &= bien
+print(f"  [{'OK' if bien else 'FALLA'}] H7) Diseño de anclajes con sismo (kh = 0.15, FS requerido 1.10): FS sin anclajes {FQ0:.3f}; "
+      f"{len(rQ['anclajes'])} anclajes de Td = {rQ['T']:.0f} kN -> FS {rQ['F']:.3f} (verificación fina {rQv['F']:.3f})")
 
 print("\nRESULTADO GLOBAL:", "TODO CORRECTO" if OK else "HAY FALLAS")

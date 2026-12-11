@@ -60,6 +60,8 @@ class Perfil:
     agua: np.ndarray | None = None        # (k,2) superficie freática
     ru: float = 0.0                       # coeficiente de presión de poros (si no hay freática)
     anclajes: list = field(default_factory=list)   # lista de Anclaje (marco original, no espejado)
+    kh: float = 0.0                       # coeficiente sísmico horizontal (pseudo-estático), hacia el lado del deslizamiento
+    kv: float = 0.0                       # coeficiente sísmico vertical (+ hacia arriba: reduce el peso)
 
     def yg(self, x):
         return np.interp(x, self.ground[:, 0], self.ground[:, 1])
@@ -93,7 +95,7 @@ class Perfil:
             if f is not None and not np.isscalar(f):
                 f = (-np.asarray(f[0])[::-1], np.asarray(f[1])[::-1])
             cs.append(Capa(c.nombre, c.c, c.phi, c.gamma, c.gamma_sat, f))
-        return Perfil(g, cs, a, self.ru)
+        return Perfil(g, cs, a, self.ru, kh=self.kh, kv=self.kv)
 
 
 # ------------------------------------------------------------------------------------- superficies
@@ -213,6 +215,7 @@ class Dovelas:
     Qy: np.ndarray = field(default=None)
     Mq: float = 0.0                           # momento de las fuerzas externas respecto a O
     anc: list = field(default_factory=list)   # información de cada anclaje (en el marco original)
+    Qs: np.ndarray = field(default=None)      # fuerza horizontal sísmica por dovela, kh·W (kN/m)
 
 
 def interseccion_anclaje(perfil, sup, a, x0, x1, sgn):
@@ -370,8 +373,19 @@ def crear_dovelas(perfil, sup, n=40):
             Qy[j] += f["Qy"]
             Mq += (xq - O[0]) * f["Qy"] - (f["yq"] - O[1]) * Fx
             info.append(f)
+    # sismo pseudo-estático: fuerza horizontal kh·W hacia el lado del deslizamiento (+x en el marco de cálculo)
+    # y vertical kv·W (+ hacia arriba), ambas aplicadas en el centroide de la dovela
+    Qs = np.zeros(n)
+    kh, kv = float(getattr(perfil0, "kh", 0.0) or 0.0), float(getattr(perfil0, "kv", 0.0) or 0.0)
+    if kh != 0.0 or kv != 0.0:
+        yc = 0.5 * (yb + yt)
+        Qs = kh * W
+        Qv = kv * W
+        Qx = Qx + Qs
+        Qy = Qy + Qv
+        Mq += float(np.sum((xm - O[0]) * Qv - (yc - O[1]) * Qs))
     return Dovelas(n, x0, x1, b, xm, yb, yt, alpha, beta, l, W, c, np.tan(np.radians(phi)), phi, ul,
-                   capa_base, espejo, O, sup, perfil, xi, Qx, Qy, Mq, info)
+                   capa_base, espejo, O, sup, perfil, xi, Qx, Qy, Mq, info, Qs)
 
 
 # ---------------------------------------------------------------------------- formulación general
@@ -511,7 +525,11 @@ def _angulos_interdovela(d, metodo):
 def fellenius(d):
     ca, sa = np.cos(d.alpha), np.sin(d.alpha)
     N = np.maximum(d.W * ca - d.ul - d.Qx * sa - d.Qy * ca, 0.0)
-    return float(np.sum(d.c * d.l + N * d.tphi) / np.sum(d.W * sa + d.Qx * ca - d.Qy * sa))
+    if d.sup.tipo == "circulo":       # momentos respecto al centro: las cargas se toman con su brazo real (sismo en el centroide)
+        act = np.sum(d.W * sa) + d.Mq / d.sup.R
+    else:
+        act = np.sum(d.W * sa + d.Qx * ca - d.Qy * sa)
+    return float(np.sum(d.c * d.l + N * d.tphi) / act)
 
 
 def _f0_janbu(d):

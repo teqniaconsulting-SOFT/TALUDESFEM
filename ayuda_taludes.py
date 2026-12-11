@@ -57,6 +57,53 @@ PARAMS = {
     "ru": dict(nombre="Coeficiente de presión de poros", simbolo="ru", unidad="-",
                que="Relación u/(γ·h). Valores usuales 0 a 0.5. Solo se usa si no hay superficie freática.",
                ensayo="Piezómetros (u medida) y peso de tierras sobre el punto.", tipico=None),
+    "sis_usar": dict(nombre="Incluir análisis sísmico pseudo-estático", simbolo="", unidad="",
+                     que="Si está marcado se calculan DOS condiciones: la estática (FS requerido arriba) y la sísmica, "
+                         "con una fuerza horizontal kh·W (y vertical kv·W) en el centroide de cada dovela. Cada una "
+                         "busca su propia superficie crítica y se compara con su FS requerido (AGIES NSE 2.1: 1.5 estático, "
+                         "1.10 con sismo).", ensayo="AGIES NSE 2 y NSE 2.1 (sección 7.4).", tipico=None),
+    "sis_modo": dict(nombre="Cómo definir el sismo", simbolo="", unidad="",
+                     que="«Desde Scr»: se calcula Scs = Scr·Fa·Na, Scd = Kd·Scs y AMSd = 0.40·Scd (NSE 2). «Desde la "
+                         "aceleración máxima»: se da directamente AMSd en g (por ejemplo de un estudio de sitio). "
+                         "«Directo»: se escribe kh.", ensayo="NSE 2 (4.5, 4.5.6) y estudio de amenaza del sitio.", tipico=None),
+    "sis_sismo": dict(nombre="Sismo de diseño (Kd)", simbolo="Kd", unidad="",
+                      que="Factor de escala del sismo: ordinario 0.66 (10 % en 50 años), severo 0.80 (5 %), extremo 1.00 "
+                          "(2 %), mínimo 0.55 (excepción).", ensayo="NSE 2, tabla 4.5.3-1.", tipico=None),
+    "sis_cat": dict(nombre="Categoría de obra", simbolo="", unidad="",
+                    que="Para un talud que soporta una edificación, NSE 2 (10.3.2) pide FS ≥ 1.1 aplicando el sismo "
+                        "ordinario (categoría II), severo (III) o extremo (IV). Al elegirla se ajusta el sismo de diseño.",
+                    ensayo="NSE 1 (categoría de ocupación) y NSE 2, 10.3.2.", tipico=None),
+    "sis_Scr": dict(nombre="Ordenada espectral del sitio Scr", simbolo="Scr", unidad="g",
+                    que="Ordenada espectral de periodo corto del sismo de referencia en el sitio (roca, 5 % de "
+                        "amortiguamiento). Es un dato por municipio o sitio de AGIES NSE 2.",
+                    ensayo="NSE 2: tabla/mapa de zonificación sísmica del municipio o estudio de sitio.", tipico=None),
+    "sis_Fa": dict(nombre="Coeficiente de sitio Fa", simbolo="Fa", unidad="",
+                   que="Amplificación por clase de sitio para periodos cortos. 1.0 equivale a roca firme; suelos más "
+                       "blandos dan valores distintos de 1.", ensayo="NSE 2, tablas de Fa según clase de sitio e índice de sismicidad.",
+                   tipico=None),
+    "sis_Na": dict(nombre="Factor de cercanía a fallas Na", simbolo="Na", unidad="",
+                   que="Amplificación por cercanía a fallas activas (NSE 2, 4.6.2). 1.0 si no aplica.",
+                   ensayo="NSE 2, 4.6.2 (tablas por tipo de fuente y distancia).", tipico=None),
+    "sis_AMS": dict(nombre="Aceleración máxima del suelo AMSd", simbolo="AMSd", unidad="g",
+                    que="Equivalente a la aceleración pico del suelo (PGA) del sismo de diseño. NSE 2 la define como "
+                        "AMSd = 0.40·Scd y la señala como base para licuación y estabilidad de taludes.",
+                    ensayo="NSE 2, 4.5.6, o estudio de amenaza sísmica del sitio.", tipico=None),
+    "sis_fkh": dict(nombre="Fracción f de la AMS que se usa como kh", simbolo="f", unidad="",
+                    que="kh = f·AMSd. <b>AGIES no fija este valor</b>: es criterio del ingeniero. La práctica usual toma "
+                        "f = 0.5 (Hynes-Griffin y Franklin 1984; FHWA) porque el pico de la aceleración dura muy poco y "
+                        "el talud tolera desplazamientos pequeños; f = 1.0 es el caso más conservador.",
+                    ensayo="Criterio del proyecto / práctica geotécnica; documéntelo en el informe.", tipico=None),
+    "sis_kh": dict(nombre="Coeficiente sísmico horizontal kh", simbolo="kh", unidad="",
+                   que="Fuerza horizontal = kh·W aplicada en el centroide de cada dovela hacia el lado del "
+                       "deslizamiento. Valores usuales 0.05 a 0.30.", ensayo="Se calcula de la AMS, o se escribe directo.",
+                   tipico=None),
+    "sis_kv": dict(nombre="Coeficiente sísmico vertical (fracción de kh)", simbolo="kv/kh", unidad="",
+                   que="kv = (kv/kh)·kh. Positivo = fuerza hacia arriba (reduce el peso, caso más desfavorable). Es "
+                       "usual despreciarlo (0) o tomar 0.5·kh.", ensayo="Criterio del proyecto.", tipico=None),
+    "sis_fs": dict(nombre="Factor de seguridad sísmico requerido", simbolo="FSsis", unidad="-",
+                   que="AGIES NSE 2.1 (7.4) y NSE 2 (10.3.2): FS ≥ 1.10 para condiciones sísmicas en todos los casos. "
+                       "El estático se fija en «Factor de seguridad requerido» (1.5 permanente, 1.35 temporal).",
+                   ensayo="NSE 2.1, 7.4; NSE 2, 10.3.2.", tipico=None),
     "anc_usar": dict(nombre="Incluir anclajes", simbolo="", unidad="",
                      que="Si está marcado, los anclajes de la tabla actúan en el análisis: cada uno aplica a la masa "
                          "deslizante una fuerza Td/separación (por metro de talud) en el punto donde su tendón corta la "
@@ -186,7 +233,7 @@ def html_info(U):
          "<table border='1' cellspacing='0' cellpadding='5' width='100%'><tr bgcolor='#d9d9d9'><th>Parámetro</th>"
          "<th>Qué es</th><th>Ensayo / de dónde sale</th><th>Valores orientativos</th></tr>"]
     for k in ("H", "cot", "Lc", "pts", "fondo", "cohesion", "phi", "gamma", "gamma_sat", "agua", "ru", "sup", "metodo",
-              "ndov", "fint", "busq", "fsreq", "anc_usar", "anc_inc", "anc_sv", "anc_dcresta", "anc_dpie",
+              "ndov", "fint", "busq", "fsreq", "sis_usar", "sis_modo", "sis_sismo", "sis_cat", "sis_Scr", "sis_Fa", "sis_Na", "sis_AMS", "sis_fkh", "sis_kh", "sis_kv", "sis_fs", "anc_usar", "anc_inc", "anc_sv", "anc_dcresta", "anc_dpie",
               "anc_sh", "anc_D", "anc_qs", "anc_FSb", "anc_acero", "anc_margen", "anc_bloqueo"):
         d = PARAMS[k]
         sim = f" ({d['simbolo']})" if d["simbolo"] else ""
@@ -225,6 +272,21 @@ def html_info(U):
              "<p><b>Es un prediseño.</b> La adherencia qs debe confirmarse con ensayos de arrancamiento; el programa no "
              "diseña la placa de apoyo, la protección contra corrosión ni verifica la estabilidad del grupo de anclajes "
              "ni la capacidad del suelo bajo la cabeza.</p>")
+    f.append("<h3>3c. Sismo pseudo-estático (AGIES)</h3>"
+             "<p><b>Método:</b> sobre cada dovela se aplica en su centroide una fuerza horizontal kh·W hacia el lado del "
+             "deslizamiento y una vertical kv·W (positiva hacia arriba). Entra en el equilibrio de fuerzas y de momentos de "
+             "todos los métodos. No se aumenta la presión de poros ni se reduce la resistencia del suelo (para suelos "
+             "licuables o sensibles use un estudio específico).</p>"
+             "<p><b>Lo que fija AGIES:</b> Scd = Kd·Scs con Kd = 0.66 (sismo ordinario), 0.80 (severo), 1.00 (extremo) y "
+             "0.55 (mínimo); AMSd = 0.40·Scd, equivalente al PGA y base para licuación y estabilidad de taludes (NSE 2, "
+             "4.5.3 y 4.5.6). Para taludes bajo edificación, FS ≥ 1.1 con el sismo ordinario (obra categoría II), severo "
+             "(III) o extremo (IV) (NSE 2, 10.3.2). NSE 2.1 (7.4): FS ≥ 1.50 permanente y ≥ 1.35 temporal en estático; "
+             "≥ 1.10 con sismo.</p>"
+             "<p><b>Lo que AGIES no fija:</b> el coeficiente kh del método pseudo-estático. Aquí kh = f·AMSd con f a "
+             "elección del ingeniero (por defecto 0.5, práctica usual). Documente el valor elegido en el informe.</p>"
+             "<p><b>Resultado:</b> el programa calcula la condición estática y la sísmica, cada una con su propia "
+             "superficie crítica, y las compara con sus FS requeridos. Los valores de la norma deben verificarse contra "
+             "la edición vigente.</p>")
     f.append("<h3>4. Cómo leer los resultados</h3><ul>"
              "<li><b>FS crítico:</b> el menor factor de seguridad encontrado. FS &lt; 1 indica inestabilidad; debe superar el "
              "FS requerido.</li>"
@@ -237,8 +299,8 @@ def html_info(U):
              "<li>Con superficie <b>no circular</b> compare con el círculo: una diferencia grande indica control por un "
              "estrato débil.</li></ul>")
     f.append("<h3>5. Alcance</h3><p>Equilibrio límite 2D en deformación plana, esfuerzos efectivos, estratos horizontales, "
-             "superficie freática o ru, superficies circulares y poligonales. <b>No incluye (v0.2):</b> sismo "
-             "pseudoestático, sobrecargas, refuerzos (anclajes, geotextiles, clavos), grietas de tracción, flujo "
-             "transitorio ni reducción de resistencia por elementos finitos. La presión de poros se supone hidrostática "
+             "superficie freática o ru, superficies circulares y poligonales. <b>No incluye (v0.4):</b> "
+             "sobrecargas, otros refuerzos (geotextiles, clavos), grietas de tracción, flujo "
+             "transitorio, análisis dinámico ni de desplazamientos permanentes (Newmark), ni reducción de resistencia por elementos finitos. La presión de poros se supone hidrostática "
              "vertical bajo la freática (algo conservadora con flujo paralelo al talud).</p>")
     return "".join(f)

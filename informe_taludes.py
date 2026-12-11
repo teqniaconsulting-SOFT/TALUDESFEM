@@ -11,7 +11,8 @@ import os
 
 import numpy as np
 
-from taludes_le import METODOS
+from taludes_le import METODOS, SOLO_CIRCULAR
+import taludes_sismo as SIS
 
 TXT_METODOS = (
     "Se emplea el método de equilibrio límite en dovelas con esfuerzos efectivos (criterio de Mohr–Coulomb). "
@@ -24,10 +25,21 @@ TXT_METODOS = (
 TXT_LIMITES = (
     "Análisis 2D (deformación plana) con estratos horizontales. La presión de poros se calcula como hidrostática "
     "vertical bajo la superficie freática (algo conservadora si existe flujo en el talud) o mediante el coeficiente ru. "
-    "Esta versión no incluye sismo, sobrecargas, refuerzos, grietas de tracción ni reducción de resistencia por "
-    "elementos finitos. La búsqueda no circular es una optimización local desde el círculo crítico y su resultado "
-    "puede variar alrededor de 1 % con la discretización. Los resultados deben ser verificados por el ingeniero "
-    "responsable del proyecto."
+    "Esta versión no incluye sobrecargas, otros refuerzos, grietas de tracción, análisis dinámico ni de "
+    "desplazamientos permanentes (Newmark), ni reducción de resistencia por elementos finitos; el sismo se "
+    "representa solo mediante el método pseudo-estático cuando se activa. La búsqueda no circular es una optimización "
+    "local desde el círculo crítico y su resultado puede variar alrededor de 1 % con la discretización. Los "
+    "resultados deben ser verificados por el ingeniero responsable del proyecto."
+)
+TXT_SISMO = (
+    "Análisis pseudo-estático: sobre cada dovela actúa, en su centroide, una fuerza horizontal kh·W hacia el lado del "
+    "deslizamiento y una fuerza vertical kv·W (positiva hacia arriba), sin aumento de presión de poros ni pérdida de "
+    "resistencia del suelo. La aceleración máxima del suelo se toma de AGIES NSE 2: AMSd = 0.40·Scd, con Scd = Kd·Scs "
+    "(Kd = 0.66 sismo ordinario, 0.80 severo, 1.00 extremo, 0.55 mínimo). AGIES NSE 2 (10.3.2) pide FS ≥ 1.10 con sismo "
+    "(ordinario para obra categoría II, severo para III y extremo para IV) y NSE 2.1 (7.4) pide FS ≥ 1.50 en condición "
+    "estática permanente (1.35 temporal). Las normas AGIES no definen el coeficiente kh del método pseudo-estático: "
+    "aquí se toma kh = f·AMSd, con f elegido por el ingeniero responsable. Los valores de la norma deben "
+    "verificarse contra la edición vigente."
 )
 
 
@@ -112,8 +124,13 @@ def texto_diseno(r, U):
     if d.get("msg") and d.get("F") is None:
         return d["msg"]
     f0 = r.get("F_sin") if r.get("F_sin") is not None else d["F0"]
-    t = [f"Diseño automático para FS requerido = {d['fsreq']:g}: FS sin anclajes = {f0:.3f}; con {d['n']} anclajes "
-         f"de carga de diseño Td = {d['T'] * ff:.4g} {uf}, FS ({d['m']}) = {d['F']:.3f}."]
+    if d.get("fs_sis"):
+        t = [f"Diseño automático para FS estático requerido = {d['fsreq']:g} y FS sísmico requerido = {d['fs_sis']:g}: "
+             f"FS sísmico sin anclajes = {f0:.3f}; con {d['n']} anclajes de carga de diseño Td = {d['T'] * ff:.4g} {uf}, "
+             f"FS sísmico ({d['m']}) = {d['F']:.3f}" + (f" y FS estático = {d['F_e']:.3f}." if d.get("F_e") is not None else ".")]
+    else:
+        t = [f"Diseño automático para FS requerido = {d['fsreq']:g}: FS sin anclajes = {f0:.3f}; con {d['n']} anclajes "
+             f"de carga de diseño Td = {d['T'] * ff:.4g} {uf}, FS ({d['m']}) = {d['F']:.3f}."]
     if d.get("dens"):
         t.append(f"Se densificó la distribución (separación horizontal {d['dens']['sh']:.1f} m, vertical "
                  f"{d['dens']['sv']:.1f} m) para que la carga por anclaje no pase de {d['dens']['Tmax'] * ff:.4g} {uf}.")
@@ -133,6 +150,74 @@ def fila_anclaje(f, U):
     ff = U["ff"]
     return [f["n"], f["yh"], f["xh"], f["inc"], f["Lf"], f["Lb"], f["L"], f["Td"] * ff, f["P0"] * ff, f["Pt"] * ff,
             f["acero"], f["D"] * 1000.0, f["sh"], f["T_m"] * ff, f["fsb"], f["util"] * 100.0]
+
+
+
+def info_sismo(r):
+    """dict de parámetros sísmicos si el análisis incluye sismo, si no None."""
+    sc = (r["p"].get("sismo") or {})
+    if not (sc.get("usar") and r.get("estatico")):
+        return None
+    return dict(cfg={**SIS.SISMO_PROYECTO, **sc}, q=SIS.calcular(sc))
+
+
+def ref_estatico(r):
+    """(método, FS) de referencia de la condición estática (cuando hay sismo)."""
+    e = r.get("estatico")
+    if not e:
+        return None, None
+    m = r["p"]["metodo"]
+    if m not in e["res"] or e["res"][m]["F"] is None or (e["sup"].tipo == "poligonal" and m in SOLO_CIRCULAR):
+        m = "Spencer"
+    return m, e["res"].get(m, {}).get("F")
+
+
+def conclusion_sismo(r, ref, fsreq):
+    me, Fe = ref_estatico(r)
+    fe_req = r["p"]["fsreq"]
+    m, F = ref
+    if F is None or Fe is None:
+        return "No se obtuvo un factor de seguridad de referencia."
+    ok_e, ok_s = Fe >= fe_req, F >= fsreq
+    return (f"Condición estática ({me}): FS = {Fe:.3f}, {'mayor o igual' if ok_e else 'menor'} que el requerido "
+            f"{fe_req:g} ({'CUMPLE' if ok_e else 'NO CUMPLE'}). Condición sísmica pseudo-estática ({m}): FS = {F:.3f}, "
+            f"{'mayor o igual' if ok_s else 'menor'} que el requerido {fsreq:g} ({'CUMPLE' if ok_s else 'NO CUMPLE'}). "
+            f"Resultado global: {'CUMPLE' if ok_e and ok_s else 'NO CUMPLE'}.")
+
+
+def bloques_sismo(r, U, fsreq, ref, n):
+    """Sección del informe sobre el análisis sísmico (lista de bloques)."""
+    si = info_sismo(r)
+    cfg, q = si["cfg"], si["q"]
+    me, Fe = ref_estatico(r)
+    m, F = ref
+    fe_req = r["p"]["fsreq"]
+    B = [("h1", f"{n}. Análisis sísmico pseudo-estático (AGIES)")]
+    kv = []
+    if cfg["modo"] == SIS.MODOS[0]:
+        kv += [("Sismo de diseño", cfg["sismo"]), ("Scr (ordenada espectral del sitio)", f"{cfg['Scr']:g} g"),
+               ("Fa · Na", f"{cfg['Fa']:g} · {cfg['Na']:g}"), ("Scs = Scr·Fa·Na", f"{q['Scs']:.3f} g"),
+               ("Kd", f"{q['Kd']:g}"), ("Scd = Kd·Scs", f"{q['Scd']:.3f} g")]
+    if q["AMS"] is not None:
+        kv += [("AMSd (aceleración máxima del suelo)", f"{q['AMS']:.3f} g"),
+               ("f (kh = f·AMSd)", f"{q['f']:g}")]
+    kv += [("Coeficiente sísmico horizontal kh", f"{q['kh']:.3f}"),
+           ("Coeficiente sísmico vertical kv (+ hacia arriba)", f"{q['kv']:.3f}")]
+    B.append(("kv", kv))
+    filas = [["Estática", me, _num(Fe), f"{fe_req:g}", "CUMPLE" if Fe is not None and Fe >= fe_req else "NO CUMPLE"],
+             ["Sísmica pseudo-estática", m, _num(F), f"{fsreq:g}", "CUMPLE" if F is not None and F >= fsreq else "NO CUMPLE"]]
+    B.append(("h2", "Comparación de condiciones"))
+    B.append(("tabla", ["Condición", "Método de referencia", "FS mínimo", "FS requerido", "Veredicto"], filas,
+              [4.4, 3.8, 2.4, 2.8, 3.0]))
+    e = r["estatico"]
+    filas = []
+    for mt in METODOS:
+        fe, fs_ = e["res"][mt]["F"], r["res"][mt]["F"]
+        filas.append([mt, _num(fe), _num(fs_), "—" if fe is None or fs_ is None else f"{(1 - fs_ / fe) * 100:.1f} %"])
+    B.append(("h2", "FS por método en cada condición (cada una con su superficie crítica)"))
+    B.append(("tabla", ["Método", "FS estático", "FS sísmico", "Reducción"], filas, [5.0, 3.2, 3.2, 3.2]))
+    B.append(("p", TXT_SISMO))
+    return B
 
 
 def conclusion(r, ref, fsreq):
@@ -161,9 +246,19 @@ def construir_bloques(r, U, fsreq, ref, meta, imgs, app, version):
           ("Programa", f"{app} {version} (equilibrio límite en dovelas)")]
     B.append(("kv", kv))
     B.append(("h1", "1. Resultado principal"))
-    B.append(("p", conclusion(r, ref, fsreq)))
-    B.append(("kv", [("Método de referencia", m), ("FS mínimo", _num(F)), ("FS requerido", f"{fsreq:g}"),
-                     ("Veredicto", "CUMPLE" if F is not None and F >= fsreq else "NO CUMPLE")]))
+    si = info_sismo(r)
+    if si:
+        me, Fe = ref_estatico(r)
+        B.append(("p", conclusion_sismo(r, ref, fsreq)))
+        B.append(("kv", [("FS estático (" + str(me) + ")", _num(Fe) + f"  (requerido {p['fsreq']:g})"),
+                         ("FS sísmico (" + m + ")", _num(F) + f"  (requerido {fsreq:g})"),
+                         ("kh / kv", f"{si['q']['kh']:.3f} / {si['q']['kv']:.3f}"),
+                         ("Veredicto", "CUMPLE" if Fe is not None and F is not None and Fe >= p["fsreq"] and F >= fsreq
+                          else "NO CUMPLE")]))
+    else:
+        B.append(("p", conclusion(r, ref, fsreq)))
+        B.append(("kv", [("Método de referencia", m), ("FS mínimo", _num(F)), ("FS requerido", f"{fsreq:g}"),
+                         ("Veredicto", "CUMPLE" if F is not None and F >= fsreq else "NO CUMPLE")]))
     if r.get("aviso"):
         B.append(("p", "Nota: " + r["aviso"]))
     B.append(("h1", "2. Datos del análisis"))
@@ -182,7 +277,7 @@ def construir_bloques(r, U, fsreq, ref, meta, imgs, app, version):
     if "geometria" in imgs:
         B.append(("img", imgs["geometria"], 14.5, "Figura 1. Geometría del problema."))
     B.append(("h1", "3. Resultados"))
-    B.append(("p", "Superficie crítica: " + descripcion_superficie(r) + "."))
+    B.append(("p", ("Superficie crítica (condición sísmica): " if si else "Superficie crítica: ") + descripcion_superficie(r) + "."))
     if "critica" in imgs:
         B.append(("img", imgs["critica"], 14.5, "Figura 2. Superficie crítica y dovelas."))
     B.append(("h2", "Factor de seguridad por método"))
@@ -196,6 +291,9 @@ def construir_bloques(r, U, fsreq, ref, meta, imgs, app, version):
     if "malla" in imgs and r.get("malla") is not None:
         B.append(("img", imgs["malla"], 14.0, "Figura 4. Malla de búsqueda: FS mínimo por centro de círculo."))
     ns = 4
+    if si:
+        B += bloques_sismo(r, U, fsreq, ref, ns)
+        ns += 1
     if r.get("anc_filas"):
         filas_a = r["anc_filas"]
         dp = r.get("dp", {})
@@ -493,6 +591,14 @@ def exportar_excel(ruta, r, U, fsreq, ref, meta=None, app="TaludesFEM", version=
              ("Superficie", descripcion_superficie(r)), ("Dovelas", d.n),
              ("Método de referencia", m), ("FS mínimo (referencia)", F), ("FS requerido", fsreq),
              ("Veredicto", "CUMPLE" if F is not None and F >= fsreq else "NO CUMPLE")]
+    si = info_sismo(r)
+    if si:
+        me_, Fe_ = ref_estatico(r)
+        datos[-4:] = [("Método de referencia", m), ("FS sísmico (referencia)", F), ("FS sísmico requerido", fsreq),
+                      ("FS estático (referencia)", Fe_), ("FS estático requerido", p["fsreq"]),
+                      ("kh / kv", f"{si['q']['kh']:.3f} / {si['q']['kv']:.3f}"),
+                      ("Veredicto global", "CUMPLE" if Fe_ is not None and F is not None and Fe_ >= p["fsreq"] and F >= fsreq
+                       else "NO CUMPLE")]
     for i, (a, v) in enumerate(datos, 3):
         ws.cell(row=i, column=1, value=a).font = Font(bold=True)
         ws.cell(row=i, column=2, value=v)
@@ -501,6 +607,22 @@ def exportar_excel(ruta, r, U, fsreq, ref, meta=None, app="TaludesFEM", version=
     ws.column_dimensions["A"].width = 26
     ws.column_dimensions["B"].width = 44
     ws.column_dimensions["D"].width = 70
+
+    if si:
+        ws = hoja("Sismo")
+        cfg, q = si["cfg"], si["q"]
+        filas_s = [["Modo", cfg["modo"]], ["Sismo de diseño", cfg["sismo"] if q["Kd"] is not None else ""],
+                   ["Scr (g)", cfg["Scr"] if q["Kd"] is not None else None], ["Fa", cfg["Fa"] if q["Kd"] is not None else None],
+                   ["Na", cfg["Na"] if q["Kd"] is not None else None], ["Kd", q["Kd"]], ["Scs (g)", q["Scs"]],
+                   ["Scd (g)", q["Scd"]], ["AMSd (g)", q["AMS"]], ["f (kh = f·AMSd)", q["f"]], ["kh", q["kh"]],
+                   ["kv (+ arriba)", q["kv"]], ["FS sísmico requerido", fsreq], ["FS estático requerido", p["fsreq"]]]
+        tabla(ws, 1, ["Parámetro", "Valor"], filas_s, "0.000")
+        e = r["estatico"]
+        tabla(ws, len(filas_s) + 4, ["Método", "FS estático", "FS sísmico"],
+              [[mt, e["res"][mt]["F"], r["res"][mt]["F"]] for mt in METODOS])
+        ws.cell(row=len(filas_s) + 3, column=1, value="FS por método en cada condición").font = Font(bold=True)
+        ws.column_dimensions["A"].width = 30
+        ws.column_dimensions["B"].width = 34
 
     # --- Entrada
     g = np.array(p["terreno"], float)
@@ -545,7 +667,12 @@ def exportar_excel(ruta, r, U, fsreq, ref, meta=None, app="TaludesFEM", version=
     # --- Resultados por dovela y método
     cab, filas = filas_dovelas(r, U, "Spencer" if r["res"]["Spencer"].get("det") is not None else m)
     ws = hoja("Dovelas (geometría)")
-    tabla(ws, 1, cab[:9], [f[:9] for f in filas])
+    if si:
+        cab_g = cab[:9] + [f"Fh sísmica kh·W ({U['f']})"]
+        filas_g = [f[:9] + [float(d.Qs[j] * U["ff"])] for j, f in enumerate(filas)]
+        tabla(ws, 1, cab_g, filas_g)
+    else:
+        tabla(ws, 1, cab[:9], [f[:9] for f in filas])
     ws.freeze_panes = "A2"
     for mt in METODOS:
         if r["res"][mt].get("det") is None:

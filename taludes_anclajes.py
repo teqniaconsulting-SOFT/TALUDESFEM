@@ -113,7 +113,7 @@ def armar(perfil, cab, T, dp, Lf):
 
 
 def con_anclajes(perfil, anclajes):
-    return Perfil(perfil.ground, perfil.capas, perfil.agua, perfil.ru, list(anclajes))
+    return Perfil(perfil.ground, perfil.capas, perfil.agua, perfil.ru, list(anclajes), kh=perfil.kh, kv=perfil.kv)
 
 
 # ------------------------------------------------------------------------------------------ resumen

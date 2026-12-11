@@ -1,10 +1,10 @@
-# TaludesFEM v0.3 — Estabilidad de taludes por equilibrio límite
+# TaludesFEM v0.4 — Estabilidad de taludes por equilibrio límite
 
 Programa de escritorio (Windows, un solo `.exe`) para calcular el factor de seguridad de taludes con
 **9 métodos de equilibrio límite en dovelas**, varios estratos y nivel freático o coeficiente ru.
 Interfaz en español, unidades kPa / t/m² / kg/cm², ayudas (ⓘ) en cada parámetro y pestaña **Info**.
 
-> Nota sobre el nombre: la versión 0.3 es *solo equilibrio límite*. Se conserva «FEM» por coherencia con
+> Nota sobre el nombre: la versión 0.4 es *solo equilibrio límite*. Se conserva «FEM» por coherencia con
 > ZapataFEM y PilotesFEM; la reducción de resistencia por elementos finitos (SRM) queda para una versión futura.
 
 ## Métodos
@@ -32,7 +32,25 @@ Todos salen de una formulación general (Fredlund–Krahn), con X = λ·f(x)·E 
 - **Exportación de datos a Excel** (Archivo → Exportar datos a Excel): resumen, terreno, estratos, freática, superficie,
   dovelas, una hoja de fuerzas por método (N', S, E, X) y la malla de búsqueda.
 
-## Anclajes pretensados (nuevo en v0.3)
+## Sismo pseudo-estático según AGIES (nuevo en v0.4)
+Panel «Sismo pseudo-estático según AGIES» (izquierda). Al marcarlo se calculan **dos condiciones**, cada una con su propia
+superficie crítica: la **estática** (FS requerido 1.5 permanente o 1.35 temporal) y la **sísmica** (FS requerido 1.10).
+- Sobre cada dovela actúa, en su centroide, una fuerza horizontal **kh·W** hacia el lado del deslizamiento y una vertical
+  **kv·W** (positiva hacia arriba). Entra en el equilibrio de fuerzas y de momentos de los 9 métodos.
+- Parámetros de AGIES NSE 2 que calcula el programa: Scs = Scr·Fa·Na; Scd = Kd·Scs con Kd = 0.66 (sismo ordinario),
+  0.80 (severo), 1.00 (extremo) y 0.55 (mínimo); **AMSd = 0.40·Scd** (equivalente al PGA). Para taludes bajo edificación,
+  NSE 2 (10.3.2) pide FS ≥ 1.1 con sismo ordinario (obra categoría II), severo (III) o extremo (IV); NSE 2.1 (7.4):
+  FS ≥ 1.50 permanente, ≥ 1.35 temporal en estático y ≥ 1.10 con sismo. Se puede dar Scr, la AMS o kh directamente.
+- **AGIES no define el coeficiente kh del método pseudo-estático.** Aquí kh = f·AMSd con f elegido por el ingeniero
+  (por defecto 0.5, práctica usual: Hynes-Griffin y Franklin 1984, FHWA). Con f = 1.0 se obtiene el caso más conservador.
+  Documente el valor elegido; el informe lo declara. Scr, Fa y Na deben tomarse de la edición vigente de NSE 2 para el sitio.
+- No se aumenta la presión de poros ni se reduce la resistencia del suelo por el sismo.
+- **Anclajes con sismo**: el diseño automático dimensiona para ambas condiciones (estática y sísmica) y toma la más exigente.
+- Resultados: gráficos y resumen con las dos condiciones, tabla estático vs. sísmico por método en el informe, hoja «Sismo»
+  en el Excel y columna de fuerza sísmica por dovela. Ejemplos: `ejemplos/talud_con_sismo.tfem` y
+  `ejemplos/talud_con_anclajes_y_sismo.tfem`.
+
+## Anclajes pretensados (v0.3)
 Panel «Anclajes pretensados» (izquierda) y pestaña **Anclajes** (resultados).
 - **Diseño automático** (botón ⚓): reparte filas de anclajes en la cara del talud y calcula la carga de diseño Td mínima
   para alcanzar el FS requerido, buscando de nuevo la superficie crítica con los anclajes puestos. Entrega, por anclaje:
@@ -48,6 +66,10 @@ Panel «Anclajes pretensados» (izquierda) y pestaña **Anclajes** (resultados).
   libre ≥ 4.5 m (torón) o 3 m (barra), FS de adherencia ≥ 2. **Es un prediseño**: la adherencia qs debe confirmarse con ensayos
   de arrancamiento; no se diseñan la placa de apoyo, la protección contra corrosión ni la estabilidad del grupo de anclajes.
 - Los anclajes aparecen en el informe (PDF/Word) y en el Excel (hoja «Anclajes»).
+
+## Novedades de la v0.4
+- Sismo pseudo-estático con los parámetros de AGIES NSE 2 / NSE 2.1, condición estática y sísmica a la vez, diseño de anclajes para ambas.
+- Fellenius con cargas externas usa el equilibrio de momentos (brazo real de la fuerza sísmica).
 
 ## Novedades de la v0.3
 - Diseño y verificación de anclajes pretensados (ver arriba), con ejemplo `ejemplos/talud_con_anclajes.tfem`.
@@ -65,10 +87,11 @@ Panel «Anclajes pretensados» (izquierda) y pestaña **Anclajes** (resultados).
 - Anclajes: T = 0 equivale a no tener anclajes; Bishop en forma cerrada = formulación general con anclajes; invariancia al
   espejo; equilibrio global (ΣFx, ΣFy, ΣM ≈ 1e-17); FS crece con la carga; caso φ = 0 contra una expresión independiente
   (error 0.01 %); aporte lineal dentro del bulbo; el diseño automático cumple el FS y deja el bulbo más allá de la superficie.
+- Sismo: coincide con la cuña plana de Culmann (kh y kv, error 0 %), con el equilibrio de momentos en arcilla φ = 0, es invariante al espejo, cumple el equilibrio global (≈ 1e-17), el FS baja al subir kh y el diseño de anclajes con sismo cumple el FS sísmico.
 - Orden esperado de métodos; FS decrece al subir la freática; superficie no circular ≤ circular en un estrato débil.
 
-## Limitaciones de la v0.3
-- Sin sismo, sobrecargas, otros refuerzos (geomallas, clavos) ni grietas de tracción. Sin SRM-FEM ni Janbu GPS.
+## Limitaciones de la v0.4
+- Sismo solo pseudo-estático (sin análisis dinámico ni desplazamientos de Newmark). Sin sobrecargas, otros refuerzos (geomallas, clavos) ni grietas de tracción. Sin SRM-FEM ni Janbu GPS.
 - Presión de poros hidrostática vertical (algo conservadora si hay flujo en el talud).
 - La búsqueda no circular es una optimización local desde el círculo crítico: puede quedar en un mínimo local
   y su FS varía ~1 % con el número de dovelas. Para decisiones de diseño, compruebe con una poligonal manual.

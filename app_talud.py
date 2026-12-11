@@ -31,13 +31,14 @@ from ayuda_suelos import UNIDADES
 from taludes_busqueda import buscar_circular, buscar_poligonal
 import informe_taludes as INF
 import taludes_anclajes as TA
+import taludes_sismo as SIS
 from dataclasses import asdict
 import tempfile
 from taludes_le import (Anclaje, Capa, Circulo, Perfil, Poligonal, METODOS, SOLO_CIRCULAR, analizar, _tramo_dentro,
                         crear_dovelas)
 
 APP = "TaludesFEM"
-VERSION = "0.3"
+VERSION = "0.4"
 G = 9.80665
 UNID_DEFECTO = "t/m², t/m³"
 ANC_KEYS = ["xh", "yh", "inc", "Lf", "Lb", "T", "sh"]
@@ -71,7 +72,7 @@ PROYECTO_DEFECTO = {
     "agua_modo": "freatica", "agua": [[0.0, 6.0], [20.0, 5.0], [60.0, 0.0], [90.0, 0.0]], "ru": 0.0,
     "superficie": SUPERFICIES[0], "metodo": "Spencer", "precision": "Normal (≈ 5 s)", "fmp": "semiseno",
     "circ": [30.0, 30.0, 30.0], "poli": [[15.0, 10.0], [30.0, 3.0], [45.0, 0.0], [60.0, 0.0]],
-    "fsreq": 1.5,
+    "fsreq": 1.5, "sismo": dict(SIS.SISMO_PROYECTO),
     "anc_usar": False, "anc": [], "anc_dis": dict(TA.DISENO_DEFECTO),
 }
 
@@ -85,6 +86,10 @@ def perfil_de(p):
     elif p["agua_modo"] == "ru":
         ru = float(p["ru"])
     per = Perfil(g, capas, agua, ru)
+    sc = p.get("sismo") or {}
+    if sc.get("usar"):
+        q = SIS.calcular(sc)
+        per.kh, per.kv = q["kh"], q["kv"]
     if p.get("anc_usar") and p.get("anc"):
         per.anclajes = [Anclaje(**{k: float(a[k]) for k in ANC_KEYS}) for a in p["anc"]]
     return per
@@ -98,7 +103,22 @@ def _ref_de(p, res, sup):
 
 
 def ejecutar(p, callback=None, cancelar=None):
-    """Búsqueda (si aplica) y análisis con todos los métodos. Devuelve dict de resultados."""
+    """Con sismo activo calcula la condición estática y la sísmica (cada una con su superficie crítica) y devuelve
+    la sísmica con la estática en r['estatico']; sin sismo, un solo análisis."""
+    sc = p.get("sismo") or {}
+    if not sc.get("usar"):
+        return _ejecutar_cond(p, callback, cancelar)
+    cb1 = (lambda i, n: callback(i, 2 * n)) if callback else None
+    cb2 = (lambda i, n: callback(n + i, 2 * n)) if callback else None
+    r_e = _ejecutar_cond({**p, "sismo": {**sc, "usar": False}}, cb1, cancelar)
+    r_s = _ejecutar_cond(p, cb2, cancelar)
+    r_s["estatico"] = r_e
+    r_s["t"] = r_s["t"] + r_e["t"]
+    return r_s
+
+
+def _ejecutar_cond(p, callback=None, cancelar=None):
+    """Búsqueda (si aplica) y análisis con todos los métodos para una condición de carga."""
     t0 = time.time()
     per = perfil_de(p)
     pr = PRECISION[p["precision"]]
@@ -156,35 +176,57 @@ def ejecutar(p, callback=None, cancelar=None):
 
 
 def ejecutar_diseno(p, callback=None, cancelar=None):
-    """Diseña los anclajes para el FS requerido y devuelve el análisis completo con ellos puestos."""
+    """Diseña los anclajes para el FS requerido (y, con sismo activo, también para el FS sísmico requerido; se toma
+    el caso más exigente) y devuelve el análisis completo con ellos puestos."""
     t0 = time.time()
     p0 = {**p, "anc_usar": False, "anc": []}
-    per = perfil_de(p0)
+    per = perfil_de(p0)                                     # con kh/kv si el sismo está activo
+    sc = p.get("sismo") or {}
+    sis = bool(sc.get("usar"))
+    fs_sis = float(sc.get("fs_sis", SIS.FS_SISMICO))
     dp = {**TA.DISENO_DEFECTO, **p.get("anc_dis", {})}
     fsreq = p["fsreq"]
-    dis = TA.disenar(per, dp, fsreq, (lambda i, n, s: callback(i, n + 8)) if callback else None, cancelar)
-    if not dis["anclajes"]:
+    cb = (lambda i, n, s_: callback(i, n + 8)) if callback else None
+    per_e = TA.con_anclajes(per, [])
+    per_e.kh = per_e.kv = 0.0
+    dis_e = TA.disenar(per_e, dp, fsreq, cb, cancelar)
+    dis_s = TA.disenar(per, dp, fs_sis, cb, cancelar) if sis else None
+    casos = [d for d in (dis_e, dis_s) if d is not None]
+    for d in casos:
+        if not d["anclajes"] and not d["ok"]:               # sin solución para una de las condiciones
+            r = ejecutar(p0, None, cancelar)
+            r["diseno"] = dict(msg=d["msg"], ok=False, avisos=[], F0=d["F0"])
+            return r
+    cand = [d for d in casos if d["anclajes"]]
+    if not cand:                                            # ya cumple sin anclajes
         r = ejecutar(p0, None, cancelar)
-        r["diseno"] = dict(msg=dis["msg"], ok=dis["ok"], avisos=[], F0=dis["F0"])
+        r["diseno"] = dict(msg=casos[0]["msg"], ok=True, avisos=[], F0=casos[0]["F0"])
         return r
+    dis = max(cand, key=lambda d: len(d["anclajes"]) * d["T"] / d["dp"]["sh"])
     anc = dis["anclajes"]
     dp2 = dis["dp"]
     sup_tipo = p["superficie"] if p["superficie"].startswith("Búsqueda") else SUPERFICIES[0]
-    r, F, m = None, None, ""
-    for k in range(7):
+    r, F, m, F_e = None, None, "", None
+    ok = False
+    for k in range(8):
         p2 = {**p, "superficie": sup_tipo, "anc_usar": True, "anc_dis": dp2, "anc": [asdict(a) for a in anc]}
         if callback:
             callback(60 + k, 68)
         r = ejecutar(p2, None, cancelar)
         m, F = _ref_de(p2, r["res"], r["sup"])
-        if F is not None and F >= fsreq - 1e-9:
+        F_e = None
+        if sis and r.get("estatico"):
+            F_e = _ref_de(p2, r["estatico"]["res"], r["estatico"]["sup"])[1]
+        ok_s = F is not None and F >= (fs_sis if sis else fsreq) - 1e-9
+        ok_e = (not sis) or (F_e is not None and F_e >= fsreq - 1e-9)
+        ok = ok_s and ok_e
+        if ok:
             break
         T = anc[0].T * 1.04
         anc = TA.armar(per, [(a.xh, a.yh) for a in anc], T, dp2, [a.Lf for a in anc])
-    ok = F is not None and F >= fsreq - 1e-9
     filas, avisos = TA.resumen_anclajes(per, anc, dp2, r["sup"])
     r["diseno"] = dict(msg=dis["msg"], ok=ok, avisos=avisos, F0=dis["F0"], F=F, m=m, T=anc[0].T, n=len(anc),
-                       dens=dis.get("dens"), fsreq=fsreq)
+                       dens=dis.get("dens"), fsreq=fsreq, fs_sis=fs_sis if sis else None, F_e=F_e)
     r["t"] = time.time() - t0
     return r
 
@@ -399,6 +441,45 @@ class Ventana(QtWidgets.QMainWindow):
         v4.addWidget(self.w_poli)
         lay.addWidget(g4)
 
+        g7 = QtWidgets.QGroupBox("Sismo pseudo-estático según AGIES (opcional)")
+        v7 = QtWidgets.QVBoxLayout(g7)
+        self.s_usar = QtWidgets.QCheckBox("Incluir análisis sísmico (calcula la condición estática y la sísmica)")
+        self.s_usar.setToolTip(AYT.tooltip("sis_usar", UNIDADES[UNID_DEFECTO]))
+        v7.addWidget(self.s_usar)
+        f7 = QtWidgets.QFormLayout()
+        self.s_modo = QtWidgets.QComboBox()
+        self.s_modo.addItems(SIS.MODOS)
+        self.s_cat = QtWidgets.QComboBox()
+        self.s_cat.addItems(["— (elegir sismo abajo)", "II → sismo ordinario", "III → sismo severo", "IV → sismo extremo"])
+        self.s_sismo = QtWidgets.QComboBox()
+        self.s_sismo.addItems(list(SIS.KD))
+        self.s_Scr = self._num(0.0, 5.0, 3, 0.05)
+        self.s_Fa = self._num(0.3, 3.0, 2, 0.05)
+        self.s_Na = self._num(0.3, 3.0, 2, 0.05)
+        self.s_AMS = self._num(0.0, 2.0, 3, 0.05)
+        self.s_fkh = self._num(0.0, 1.5, 2, 0.05)
+        self.s_kh = self._num(0.0, 1.0, 3, 0.01)
+        self.s_kv = self._num(-1.0, 1.0, 2, 0.1)
+        self.s_fs = self._num(1.0, 2.0, 2, 0.05)
+        for etq, clave, w in (("Cómo definir el sismo", "sis_modo", self.s_modo),
+                              ("Categoría de obra (NSE 2, 10.3.2)", "sis_cat", self.s_cat),
+                              ("Sismo de diseño (Kd)", "sis_sismo", self.s_sismo),
+                              ("Scr del sitio (g)", "sis_Scr", self.s_Scr),
+                              ("Fa (sitio)", "sis_Fa", self.s_Fa),
+                              ("Na (cercanía a fallas)", "sis_Na", self.s_Na),
+                              ("AMSd (g)", "sis_AMS", self.s_AMS),
+                              ("f: kh = f·AMSd", "sis_fkh", self.s_fkh),
+                              ("kh", "sis_kh", self.s_kh),
+                              ("kv / kh (+ hacia arriba)", "sis_kv", self.s_kv),
+                              ("FS sísmico requerido", "sis_fs", self.s_fs)):
+            f7.addRow(self._lbl(etq, clave), w)
+        v7.addLayout(f7)
+        self.s_txt = QtWidgets.QLabel("")
+        self.s_txt.setWordWrap(True)
+        self.s_txt.setStyleSheet("color:#1f4e79;")
+        v7.addWidget(self.s_txt)
+        lay.addWidget(g7)
+
         g6 = QtWidgets.QGroupBox("Anclajes pretensados (opcional)")
         v6 = QtWidgets.QVBoxLayout(g6)
         self.anc_usar = QtWidgets.QCheckBox("Incluir los anclajes de la tabla en el análisis")
@@ -548,7 +629,15 @@ class Ventana(QtWidgets.QMainWindow):
         for w_ in (self.xc, self.yc, self.Rc, self.ru):
             w_.valueChanged.connect(self.vista_previa)
         self.fsreq.valueChanged.connect(self._reevaluar)
+        self.s_fs.valueChanged.connect(self._reevaluar)
         self.anc_usar.toggled.connect(self.vista_previa)
+        self.s_usar.toggled.connect(self._visibilidad)
+        self.s_modo.currentIndexChanged.connect(self._visibilidad)
+        self.s_cat.currentIndexChanged.connect(self._categoria_sismo)
+        for w_ in (self.s_sismo,):
+            w_.currentIndexChanged.connect(self._visibilidad)
+        for w_ in (self.s_Scr, self.s_Fa, self.s_Na, self.s_AMS, self.s_fkh, self.s_kh, self.s_kv):
+            w_.valueChanged.connect(self._visibilidad)
 
     def _visibilidad(self, *_):
         s = self.sup.currentText()
@@ -559,6 +648,18 @@ class Ventana(QtWidgets.QMainWindow):
         m = self.agua_modo.currentIndex()
         self.t_agua.setVisible(m == 1)
         self.ru.setEnabled(m == 2)
+        on = self.s_usar.isChecked()
+        modo = self.s_modo.currentIndex()
+        for w_, act in ((self.s_modo, True), (self.s_cat, modo == 0), (self.s_sismo, modo == 0),
+                        (self.s_Scr, modo == 0), (self.s_Fa, modo == 0), (self.s_Na, modo == 0),
+                        (self.s_AMS, modo == 1), (self.s_fkh, modo in (0, 1)), (self.s_kh, modo == 2),
+                        (self.s_kv, True), (self.s_fs, True)):
+            w_.setEnabled(on and act)
+        try:
+            q = SIS.calcular(self._leer_sismo())
+            self.s_txt.setText((q["texto"] + f";  kv = {q['kv']:.3f}") if on else "")
+        except Exception:
+            self.s_txt.setText("")
         self.vista_previa()
 
     # ------------------------------------------------------------------------ unidades y tabla
@@ -764,6 +865,32 @@ class Ventana(QtWidgets.QMainWindow):
             w.blockSignals(False)
         self.a_acero.setCurrentText(d["acero"])
 
+    def _leer_sismo(self):
+        return dict(usar=self.s_usar.isChecked(), modo=self.s_modo.currentText(), sismo=self.s_sismo.currentText(),
+                    Scr=self.s_Scr.value(), Fa=self.s_Fa.value(), Na=self.s_Na.value(), AMS=self.s_AMS.value(),
+                    fkh=self.s_fkh.value(), kh=self.s_kh.value(), kv_rel=self.s_kv.value(), fs_sis=self.s_fs.value())
+
+    def _poner_sismo(self, d):
+        d = {**SIS.SISMO_PROYECTO, **(d or {})}
+        ws = (self.s_usar, self.s_modo, self.s_sismo, self.s_cat, self.s_Scr, self.s_Fa, self.s_Na, self.s_AMS,
+              self.s_fkh, self.s_kh, self.s_kv, self.s_fs)
+        for w in ws:
+            w.blockSignals(True)
+        self.s_usar.setChecked(bool(d["usar"]))
+        self.s_modo.setCurrentText(d["modo"])
+        self.s_sismo.setCurrentText(d["sismo"])
+        self.s_cat.setCurrentIndex(0)
+        for w, k in ((self.s_Scr, "Scr"), (self.s_Fa, "Fa"), (self.s_Na, "Na"), (self.s_AMS, "AMS"),
+                     (self.s_fkh, "fkh"), (self.s_kh, "kh"), (self.s_kv, "kv_rel"), (self.s_fs, "fs_sis")):
+            w.setValue(float(d[k]))
+        for w in ws:
+            w.blockSignals(False)
+
+    def _categoria_sismo(self, i):
+        if i <= 0:
+            return
+        self.s_sismo.setCurrentText(SIS.CATEGORIA_SISMO[["II", "III", "IV"][i - 1]])
+
     def disenar_anclajes(self):
         self.calcular(modo="diseno")
 
@@ -788,7 +915,7 @@ class Ventana(QtWidgets.QMainWindow):
                 "superficie": self.sup.currentText(), "metodo": self.metodo.currentText(),
                 "precision": self.prec.currentText(), "fmp": self.fmp.currentText(),
                 "circ": [self.xc.value(), self.yc.value(), self.Rc.value()], "poli": self._leer_pts(self.t_poli),
-                "fsreq": self.fsreq.value(),
+                "fsreq": self.fsreq.value(), "sismo": self._leer_sismo(),
                 "anc_usar": self.anc_usar.isChecked(), "anc": self._leer_anc(), "anc_dis": self._leer_dis()}
 
     def cargar(self, p):
@@ -817,6 +944,7 @@ class Ventana(QtWidgets.QMainWindow):
         for w in (self.unid, self.sup, self.metodo, self.prec, self.fmp, self.agua_modo):
             w.blockSignals(False)
         self._poner_dis(p.get("anc_dis", TA.DISENO_DEFECTO))
+        self._poner_sismo(p.get("sismo"))
         self.anc_usar.blockSignals(True)
         self.anc_usar.setChecked(bool(p.get("anc_usar", False)))
         self.anc_usar.blockSignals(False)
@@ -989,9 +1117,23 @@ class Ventana(QtWidgets.QMainWindow):
         tipo = "no circular" if r["sup"].tipo == "poligonal" else "circular"
         Fm = ref[1]
         txt = f"{ref[0]}: FS = {Fm:.3f}" if Fm is not None else "—"
-        col = "#0a7a2f" if Fm is not None and Fm >= self.fsreq.value() else "#c00000"
-        ax.set_title(f"Superficie crítica {tipo} — {txt}\nFS requerido {self.fsreq.value():g}: "
-                     f"{'CUMPLE' if Fm is not None and Fm >= self.fsreq.value() else 'NO CUMPLE'}", color=col, fontsize=10)
+        fr = self._fsreq(r)
+        ok_s = Fm is not None and Fm >= fr
+        col = "#0a7a2f" if ok_s else "#c00000"
+        if r.get("estatico"):
+            me, Fe = self._F_ref_est(r)
+            ok_e = Fe is not None and Fe >= self.fsreq.value()
+            q = SIS.calcular(p["sismo"])
+            col = "#0a7a2f" if ok_s and ok_e else "#c00000"
+            ax.set_title(f"Condición sísmica (kh = {q['kh']:.3f}, kv = {q['kv']:.3f})\n"
+                         f"superficie crítica {tipo} — {txt}\n"
+                         f"FS sísmico requerido {fr:g}: {'CUMPLE' if ok_s else 'NO CUMPLE'}\n"
+                         f"Estática ({me}): FS = {Fe:.3f}, requerido {self.fsreq.value():g}: "
+                         f"{'CUMPLE' if ok_e else 'NO CUMPLE'}",
+                         color=col, fontsize=8.5)
+        else:
+            ax.set_title(f"Superficie crítica {tipo} — {txt}\nFS requerido {fr:g}: "
+                         f"{'CUMPLE' if ok_s else 'NO CUMPLE'}", color=col, fontsize=10)
         self.c_res.draw_idle()
         # comparación de métodos
         fig = self.c_met.fig
@@ -1007,12 +1149,22 @@ class Ventana(QtWidgets.QMainWindow):
         ax.set_yticklabels(nombres)
         ax.invert_yaxis()
         ax.axvline(1.0, color="k", lw=1)
-        ax.axvline(self.fsreq.value(), color="#c00000", ls="--", lw=1.4, label=f"FS requerido = {self.fsreq.value():g}")
-        ax.set_xlim(0, max(max(vals) * 1.12, self.fsreq.value() * 1.1))
+        fr = self._fsreq(r)
+        etq_req = "FS sísmico requerido" if r.get("estatico") else "FS requerido"
+        ax.axvline(fr, color="#c00000", ls="--", lw=1.4, label=f"{etq_req} = {fr:g}")
+        xmax = max(max(vals) * 1.12, fr * 1.1)
+        if r.get("estatico"):
+            ve = [r["estatico"]["res"][m]["F"] for m in nombres]
+            ys_ = [i for i, v in enumerate(ve) if v is not None]
+            ax.plot([ve[i] for i in ys_], ys_, "D", color="#e8a317", mec="k", ms=7, zorder=5, label="FS estático (cada método)")
+            ax.axvline(self.fsreq.value(), color="#e8a317", ls=":", lw=1.4, label=f"FS estático requerido = {self.fsreq.value():g}")
+            xmax = max(xmax, max(v for v in ve if v is not None) * 1.1, self.fsreq.value() * 1.1)
+        ax.set_xlim(0, xmax)
         ax.set_xlabel("Factor de seguridad")
-        ax.set_title("FS de la superficie crítica por método\n(azul oscuro: métodos rigurosos)", fontsize=11)
+        ax.set_title(("FS por método — condición sísmica" if r.get("estatico") else "FS de la superficie crítica por método") + "\n(azul oscuro: métodos rigurosos)", fontsize=11)
         ax.grid(alpha=.3, axis="x")
-        ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.14), fontsize=9)
+        ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.30 if r.get("estatico") else -0.14),
+                  fontsize=9)
         self.c_met.draw_idle()
         # malla de búsqueda
         fig = self.c_malla.fig
@@ -1049,6 +1201,18 @@ class Ventana(QtWidgets.QMainWindow):
         self.llenar_anclajes()
         self.resumen.setPlainText(self.texto_resumen(r))
 
+    def _fsreq(self, r=None):
+        """FS requerido que corresponde al resultado mostrado: el sísmico si el análisis incluye sismo."""
+        r = r if r is not None else self.r
+        if r is not None and r.get("estatico") and (r["p"].get("sismo") or {}).get("usar"):
+            return self.s_fs.value()
+        return self.fsreq.value()
+
+    def _F_ref_est(self, r):
+        if not r.get("estatico"):
+            return None, None
+        return INF.ref_estatico(r)
+
     def _F_ref(self, r):
         """Método de referencia para el veredicto: el de la búsqueda si es válido, si no Spencer."""
         m = r["p"]["metodo"]
@@ -1068,6 +1232,9 @@ class Ventana(QtWidgets.QMainWindow):
         cols = ["#", "x medio (m)", "Ancho (m)", "α base (°)", "Long. base (m)", f"Peso W ({U['f']})", f"c' ({U['p']})",
                 "φ' (°)", f"u base ({U['p']})", f"N' ({U['f']})", f"S resist. ({U['f']})", f"E interdovela ({U['f']})",
                 f"X interdovela ({U['f']})"]
+        con_sis = d.Qs is not None and bool(np.any(d.Qs))
+        if con_sis:
+            cols.append(f"Fh sísmica kh·W ({U['f']})")
         self.t_dov.setColumnCount(len(cols))
         self.t_dov.setHorizontalHeaderLabels(cols)
         self.t_dov.setRowCount(d.n)
@@ -1081,6 +1248,8 @@ class Ventana(QtWidgets.QMainWindow):
                 vals += [det["E"][j + 1] * ff, det["X"][j + 1] * ff] if "E" in det else [float("nan")] * 2
             else:
                 vals += [float("nan")] * 4
+            if con_sis:
+                vals.append(d.Qs[j] * ff)
             for k, v in enumerate(vals):
                 txt = "—" if (isinstance(v, float) and not np.isfinite(v)) else (str(v) if k == 0 else f"{v:.3f}")
                 self.t_dov.setItem(j, k, QtWidgets.QTableWidgetItem(txt))
@@ -1129,7 +1298,7 @@ class Ventana(QtWidgets.QMainWindow):
         if r.get("F_sin") is not None:
             ref = self._F_ref(r)
             L.append(f"Factor de seguridad sin anclajes ({r['m_sin']}): {r['F_sin']:.3f}")
-            L.append(f"Factor de seguridad con anclajes ({ref[0]}): {ref[1]:.3f}   (requerido {self.fsreq.value():g})")
+            L.append(f"Factor de seguridad con anclajes ({ref[0]}): {ref[1]:.3f}   (requerido {self._fsreq(r):g})")
         Tm = sum(f["T_m"] for f in filas)
         L.append(f"Anclajes: {len(filas)} filas en el plano;  fuerza total aportada por metro de talud: "
                  f"{Tm * ff:.4g} {U['f']}")
@@ -1245,13 +1414,29 @@ class Ventana(QtWidgets.QMainWindow):
             L.append("Nota: " + r["aviso"])
         L.append(f"Dovelas: {d.n};  dirección del deslizamiento: hacia {'la izquierda' if d.espejo else 'la derecha'}")
         L.append("")
-        L.append("FACTOR DE SEGURIDAD POR MÉTODO")
-        for mt in METODOS:
-            rs = r["res"][mt]
-            v = f"{rs['F']:.3f}" if rs["F"] is not None else "  —  "
-            extra = f"   (λ = {rs['lam']:.3f})" if rs.get("lam") is not None else ""
-            extra += f"   [{rs['aviso'].strip()}]" if rs["aviso"] else ""
-            L.append(f"  {mt:<22} {v}{extra}")
+        if r.get("estatico"):
+            q = SIS.calcular(p["sismo"])
+            L.append("SISMO PSEUDO-ESTÁTICO (AGIES)")
+            L.append("  " + q["texto"])
+            L.append(f"  kv = {q['kv']:.3f} (+ hacia arriba);  FS requeridos: estático {self.fsreq.value():g}, "
+                     f"sísmico {self._fsreq(r):g}")
+            L.append("  AGIES no fija kh: aquí kh = f·AMSd con f elegido por el ingeniero.")
+            L.append("")
+            L.append("FACTOR DE SEGURIDAD POR MÉTODO         sísmico   estático")
+            for mt in METODOS:
+                rs, re_ = r["res"][mt], r["estatico"]["res"][mt]
+                v = f"{rs['F']:.3f}" if rs["F"] is not None else "  —  "
+                ve = f"{re_['F']:.3f}" if re_["F"] is not None else "  —  "
+                extra = f"   [{rs['aviso'].strip()}]" if rs["aviso"] else ""
+                L.append(f"  {mt:<22} {v:>10} {ve:>10}{extra}")
+        else:
+            L.append("FACTOR DE SEGURIDAD POR MÉTODO")
+            for mt in METODOS:
+                rs = r["res"][mt]
+                v = f"{rs['F']:.3f}" if rs["F"] is not None else "  —  "
+                extra = f"   (λ = {rs['lam']:.3f})" if rs.get("lam") is not None else ""
+                extra += f"   [{rs['aviso'].strip()}]" if rs["aviso"] else ""
+                L.append(f"  {mt:<22} {v}{extra}")
         if r.get("anc_filas"):
             filas = r["anc_filas"]
             uf, ff = self._uf(U), U["ff"]
@@ -1266,9 +1451,19 @@ class Ventana(QtWidgets.QMainWindow):
             for f in filas:
                 L.append(f"  {f['n']:>3}   {f['yh']:>7.2f}   {f['Lf']:>7.1f}   {f['Lb']:>7.1f}   {f['L']:>7.1f}")
         L.append("")
-        ok = Fm is not None and Fm >= self.fsreq.value()
-        L.append(f"Referencia ({m}): FS = {Fm:.3f}   |   FS requerido = {self.fsreq.value():g}   →   "
-                 f"{'CUMPLE' if ok else 'NO CUMPLE'}" if Fm is not None else "Sin resultado de referencia")
+        fr = self._fsreq(r)
+        ok = Fm is not None and Fm >= fr
+        if r.get("estatico"):
+            me, Fe = self._F_ref_est(r)
+            ok_e = Fe is not None and Fe >= self.fsreq.value()
+            L.append(f"Condición ESTÁTICA   ({me}): FS = {Fe:.3f}   |   FS requerido = {self.fsreq.value():g}   →   "
+                     f"{'CUMPLE' if ok_e else 'NO CUMPLE'}")
+            L.append(f"Condición SÍSMICA    ({m}): FS = {Fm:.3f}   |   FS requerido = {fr:g}   →   "
+                     f"{'CUMPLE' if ok else 'NO CUMPLE'}")
+            L.append(f"RESULTADO GLOBAL: {'CUMPLE' if ok and ok_e else 'NO CUMPLE'}")
+        else:
+            L.append(f"Referencia ({m}): FS = {Fm:.3f}   |   FS requerido = {fr:g}   →   "
+                     f"{'CUMPLE' if ok else 'NO CUMPLE'}" if Fm is not None else "Sin resultado de referencia")
         if r["F_circ"] is not None and r["F_poli"] is not None:
             L.append(f"Círculo crítico: FS = {r['F_circ']:.3f};  superficie no circular optimizada: FS = {r['F_poli']:.3f} "
                      f"({(1 - r['F_poli'] / r['F_circ']) * 100:.1f} % menor)")
@@ -1284,7 +1479,7 @@ class Ventana(QtWidgets.QMainWindow):
         L.append("  • Los métodos rigurosos (Spencer, Morgenstern–Price) cumplen equilibrio de fuerzas y de momentos.")
         L.append("  • Fellenius y Janbu simplificado suelen dar valores menores (conservadores).")
         L.append("  • Presión de poros: hidrostática vertical bajo la freática (algo conservadora con flujo en el talud).")
-        L.append("  • No incluye sismo, sobrecargas ni grietas de tracción (v0.3).")
+        L.append("  • No incluye sobrecargas, grietas de tracción ni análisis dinámico; el sismo es solo pseudo-estático (v0.4).")
         L.append(f"  • Tiempo de cálculo: {r['t']:.1f} s")
         return "\n".join(L)
 
@@ -1391,7 +1586,7 @@ class Ventana(QtWidgets.QMainWindow):
         if not ruta:
             return
         try:
-            INF.exportar_excel(ruta, self.r, self.U, self.fsreq.value(), self._F_ref(self.r),
+            INF.exportar_excel(ruta, self.r, self.U, self._fsreq(), self._F_ref(self.r),
                                meta if meta is not None else self._meta(False), APP, VERSION)
         except Exception as ex:
             QtWidgets.QMessageBox.critical(self, APP, f"No se pudo escribir el archivo:\n{ex}")
@@ -1413,7 +1608,7 @@ class Ventana(QtWidgets.QMainWindow):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 imgs = self._imagenes(tmp)
-                bloques = INF.construir_bloques(self.r, self.U, self.fsreq.value(), self._F_ref(self.r), meta, imgs,
+                bloques = INF.construir_bloques(self.r, self.U, self._fsreq(), self._F_ref(self.r), meta, imgs,
                                                 APP, VERSION)
                 (INF.informe_pdf if formato == "pdf" else INF.informe_docx)(ruta, bloques, APP, VERSION)
         except Exception as ex:
@@ -1427,8 +1622,10 @@ class Ventana(QtWidgets.QMainWindow):
             "• Superficies circulares y poligonales; búsqueda automática del FS mínimo.\n"
             "• Agua: superficie freática (u hidrostática vertical) o coeficiente ru.\n"
             "• Anclajes pretensados: prediseño (carga, longitudes, tendón); no incluye otros refuerzos.\n"
-            "• No incluye (v0.3): sismo pseudoestático, sobrecargas, grietas de tracción, flujo\n"
-            "  transitorio ni reducción de resistencia por elementos finitos.\n"
+            "• Sismo: método pseudo-estático (kh·W, kv·W en cada dovela) con parámetros de AGIES NSE 2;\n"
+            "  AGIES no fija kh, lo elige el ingeniero (kh = f·AMSd). Sin aumento de presión de poros.\n"
+            "• No incluye (v0.4): sobrecargas, grietas de tracción, flujo transitorio, análisis dinámico\n"
+            "  ni desplazamientos permanentes (Newmark), ni reducción de resistencia por elementos finitos.\n"
             "• Para arcilla no drenada use c = su y φ = 0."))
 
 
